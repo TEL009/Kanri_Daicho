@@ -245,7 +245,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.1.0";
+    const APP_VERSION = "1.1.1";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -689,6 +689,7 @@
       const [view, setView] = useState("board");
       const [showForm, setShowForm] = useState(false);
       const [showQuickAdd, setShowQuickAdd] = useState(false);
+      const [quickMode, setQuickMode] = useState("manual"); // "manual"(手入力のクイック入力) | "voice"(音声入力)
       const [editing, setEditing] = useState(null);
       const [showImport, setShowImport] = useState(false);
       const [showTagAdmin, setShowTagAdmin] = useState(false);
@@ -1882,7 +1883,8 @@
               tags={tags}
               searchQuery={searchQuery}
               setSearchQuery={setSearchQuery}
-              onAdd={() => setShowQuickAdd(true)}
+              onAdd={() => { setQuickMode("manual"); setShowQuickAdd(true); }}
+              onAddVoice={() => { setQuickMode("voice"); setShowQuickAdd(true); }}
               onEdit={(r) => { setEditing(r); setShowForm(true); }}
               onDelete={deleteRecord}
               onOpenEquip={(r) => setShowEquip(r)}
@@ -1954,6 +1956,9 @@
               </div>
               <button style={styles.primaryBtn} onClick={() => { setEditing(null); setShowForm(true); }}>
                 <Plus size={16} /> 新規登録
+              </button>
+              <button style={{ ...styles.ghostBtn, padding: "7px 13px", fontWeight: 600 }} onClick={() => { setQuickMode("voice"); setShowQuickAdd(true); }} title="話すだけで件名・種別・得意先・内容を入力">
+                <MicSvg size={15} /> 音声入力
               </button>
               <div style={styles.viewToggle}>
                 <button
@@ -2329,6 +2334,7 @@
 
           {showQuickAdd && (
             <QuickAddForm
+              mode={quickMode}
               gasUrl={gasUrl}
               voiceDictionary={voiceDictionary}
               customerOptions={customerOptions}
@@ -3899,12 +3905,14 @@
 
     // ================= クイック登録(スマホの「＋追加」) =================
     // 音声入力を主役にした作り: 大きな録音ボタン → 解析結果が各欄に入る → 確認して「登録」
-    function QuickAddForm({ gasUrl, voiceDictionary, customerOptions, kinds, getColor, onSave, onCancel, onReorderCustomerOptions, onReorderKinds, onSetOptionColor, onRemoveCustomerOption, onRenameCustomerOption }) {
+    function QuickAddForm({ mode = "manual", gasUrl, voiceDictionary, customerOptions, kinds, getColor, onSave, onCancel, onReorderCustomerOptions, onReorderKinds, onSetOptionColor, onRemoveCustomerOption, onRenameCustomerOption }) {
       const [subject, setSubject] = useState("");
       const [customer, setCustomer] = useState("");
       const [kind, setKind] = useState("");
       const [content, setContent] = useState("");
       const [voiceFilled, setVoiceFilled] = useState(false);
+      const isVoice = mode === "voice";
+      const subjectRef = useRef(null);
       const handleRenameCustomer = (oldV, newV) => {
         const applied = onRenameCustomerOption(oldV, newV);
         if (applied && customer === oldV) setCustomer(applied);
@@ -3923,6 +3931,12 @@
         },
       });
 
+      // 音声入力モードは開いた直後に録音を始める(ボタンをタップして開いた操作がそのまま許可操作になる)。手入力モードは件名にカーソルを置く
+      useEffect(() => {
+        if (isVoice) voice.toggle();
+        else subjectRef.current?.focus();
+      }, []);
+
       const submit = () => {
         if (!subject.trim()) { alert("拠点名（件名）を入力してください"); return; }
         if (!kind) { alert("種別を選択してください"); return; }
@@ -3936,13 +3950,13 @@
         <div style={styles.overlay} onClick={onCancel}>
           <div style={{ ...styles.modal, maxWidth: 420, padding: "16px 18px 18px" }} onClick={e => e.stopPropagation()}>
             <div style={{ ...styles.modalHead, marginBottom: 4 }}>
-              <div style={styles.modalTitle}>クイック登録</div>
+              <div style={styles.modalTitle}>{isVoice ? "音声入力" : "クイック入力"}</div>
               <button style={{ ...styles.iconBtn, width: 36, height: 36 }} onClick={onCancel} aria-label="閉じる"><X size={18} /></button>
             </div>
 
-            <VoiceHero voice={voice} />
+            {isVoice && <VoiceHero voice={voice} />}
 
-            {voiceFilled && !voice.busy && (
+            {isVoice && voiceFilled && !voice.busy && (
               <div style={{ margin: "10px 0 0", padding: "8px 10px", borderRadius: 8, fontSize: 12, lineHeight: 1.5, color: "var(--clrc7c1b3)", background: "var(--clr26221a)", border: "1px solid var(--clr3a352b)" }}>
                 音声から入力しました。内容を確認して、違うところは直してから「登録」を押してください。
               </div>
@@ -3952,6 +3966,7 @@
               <div>
                 <div style={label}>拠点名（件名）*</div>
                 <input
+                  ref={subjectRef}
                   style={fieldInput}
                   value={subject}
                   placeholder="例: 大平モータース"
@@ -4120,7 +4135,7 @@
     }
 
     function MobilePhoneView({
-      onForcePc, records, allRecords, codes, tags, searchQuery, setSearchQuery, onAdd, onEdit, onDelete, onOpenEquip, getColor,
+      onForcePc, records, allRecords, codes, tags, searchQuery, setSearchQuery, onAdd, onAddVoice, onEdit, onDelete, onOpenEquip, getColor,
       exportBackup, exportScheduleXlsx, exportScheduleIcs, onImportBackupClick, gasUrl, syncing, syncError, fetchFromCloud, onOpenCloudConfig,
       calCursor, setCalCursor, calAxis, setCalAxis, theme, setTheme, hideCompleted, setHideCompleted,
       boardRouteFilter, setBoardRouteFilter, activeBoardStatuses, statusVisibility, boardLayout, onMoveStatus, onReorderStatuses, onExpandStatus,
@@ -4297,13 +4312,26 @@
           )}
 
           <button
+            onClick={onAddVoice}
+            style={{
+              position: "fixed", right: 20, bottom: 92, width: 56, height: 56, borderRadius: 28,
+              background: "var(--clrc68a3d)", color: "var(--clr151310)", border: "none", boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
+              display: "flex", alignItems: "center", justifyContent: "center", zIndex: 40,
+            }}
+            title="音声入力"
+            aria-label="音声入力"
+          >
+            <MicSvg size={26} />
+          </button>
+          <button
             onClick={onAdd}
             style={{
               position: "fixed", right: 20, bottom: 24, width: 56, height: 56, borderRadius: 28,
               background: "var(--clrc68a3d)", color: "var(--clr151310)", border: "none", boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
               display: "flex", alignItems: "center", justifyContent: "center", zIndex: 40,
             }}
-            title="新規登録"
+            title="クイック入力"
+            aria-label="クイック入力"
           >
             <Plus size={26} />
           </button>
