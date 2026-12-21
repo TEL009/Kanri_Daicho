@@ -245,7 +245,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.1.1";
+    const APP_VERSION = "1.1.2";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -4043,6 +4043,37 @@
     function MobileBoardView({ records, statuses, onEdit, onMoveStatus, getColor }) {
       const [openStatus, setOpenStatus] = useState(null);
 
+      // 階層(ステータス一覧 → 各ステータスの案件一覧)の移動を、ブラウザの履歴と連動させる。
+      //  ・開くとき履歴を1つ積む → スマホの戻る操作(端からのスワイプ/戻るボタン)で一覧に戻れる(アプリ自体からは出ない)
+      //  ・画面のどこでも、右方向へスワイプすると1階層戻る
+      const openLevel = (st) => {
+        try { history.pushState({ kdOpen: st }, ""); } catch (e) {}
+        setOpenStatus(st);
+      };
+      const backLevel = () => {
+        if (history.state && history.state.kdOpen) history.back(); // popstate 側で一覧へ戻る
+        else setOpenStatus(null);
+      };
+      useEffect(() => {
+        const onPop = () => setOpenStatus(null);
+        window.addEventListener("popstate", onPop);
+        return () => window.removeEventListener("popstate", onPop);
+      }, []);
+      const swipeRef = useRef(null);
+      const onSwipeStart = (e) => {
+        const t = e.touches[0];
+        // 画面の左端(24px以内)は、ブラウザ標準の「戻るスワイプ」に任せる(二重に戻らないように)
+        swipeRef.current = t.clientX < 24 ? null : { x: t.clientX, y: t.clientY, at: Date.now() };
+      };
+      const onSwipeEnd = (e) => {
+        const st = swipeRef.current;
+        swipeRef.current = null;
+        if (!st) return;
+        const t = e.changedTouches[0];
+        const dx = t.clientX - st.x, dy = t.clientY - st.y;
+        if (dx > 80 && Math.abs(dy) < 60 && Math.abs(dx) > Math.abs(dy) * 2 && Date.now() - st.at < 700) backLevel();
+      };
+
       const byStatus = useMemo(() => {
         const map = {};
         for (const s of statuses) map[s] = [];
@@ -4061,9 +4092,9 @@
       if (openStatus) {
         const items = byStatus[openStatus] || [];
         return (
-          <div>
+          <div onTouchStart={onSwipeStart} onTouchEnd={onSwipeEnd} style={{ minHeight: "60vh" }}>
             <button
-              onClick={() => setOpenStatus(null)}
+              onClick={backLevel}
               style={{ display: "flex", alignItems: "center", gap: 4, background: "transparent", border: "none", color: "var(--clrc68a3d)", fontSize: 13, fontWeight: 600, padding: "4px 0", marginBottom: 10 }}
             >
               <ChevronLeft size={16} /> ステータス一覧に戻る
@@ -4118,7 +4149,7 @@
           {statuses.map(status => (
             <div
               key={status}
-              onClick={() => setOpenStatus(status)}
+              onClick={() => openLevel(status)}
               style={{
                 display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", borderRadius: 10,
                 border: "1px solid var(--clr3a352b)", background: "var(--clr1c1a15)", cursor: "pointer",
