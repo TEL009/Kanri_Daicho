@@ -185,6 +185,8 @@
     @keyframes spin { 100% { transform: rotate(360deg); } }
     @keyframes voicePulse { 0% { box-shadow: 0 0 0 0 rgba(217,100,74,0.55); } 70% { box-shadow: 0 0 0 22px rgba(217,100,74,0); } 100% { box-shadow: 0 0 0 0 rgba(217,100,74,0); } }
     .spin-icon { animation: spin 1s linear infinite; }
+    .board-level-btn { opacity: 0.7; }
+    .board-level-btn:hover { opacity: 1; background: rgba(0,0,0,0.18) !important; }
   </style>
 </head>
 <body>
@@ -245,7 +247,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.2.1";
+    const APP_VERSION = "1.2.2";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -2269,6 +2271,7 @@
               onMoveStatus={moveRecordStatus}
               onReorderStatuses={(from, to) => reorderStatuses(boardRouteFilter, from, to)}
               onExpandStatus={(s) => toggleStatusHidden(s, "visible")}
+              onSetStatusLevel={toggleStatusHidden}
               getColor={getColor}
             />
           )}
@@ -5376,8 +5379,9 @@
       );
     }
 
-    function BoardView({ onDuplicate, onSetLayout, records, codes, tags, statuses, statusVisibility, layout, scale, onEdit, onDelete, onOpenEquip, onMoveStatus, onReorderStatuses, onExpandStatus, getColor }) {
+    function BoardView({ onDuplicate, onSetLayout, records, codes, tags, statuses, statusVisibility, layout, scale, onEdit, onDelete, onOpenEquip, onMoveStatus, onReorderStatuses, onExpandStatus, onSetStatusLevel, getColor }) {
       const [dragCardId, setDragCardId] = useState(null);
+      const [showHiddenList, setShowHiddenList] = useState(false);
       const [dragStatus, setDragStatus] = useState(null);
       const [overStatus, setOverStatus] = useState(null);
 
@@ -5390,6 +5394,34 @@
         () => statuses.filter(s => visLevel(s) === "collapsed"),
         [statuses, statusVisibility]
       );
+      const hiddenStatuses = useMemo(
+        () => statuses.filter(s => visLevel(s) === "hidden"),
+        [statuses, statusVisibility]
+      );
+      // 列見出し・簡易表示欄に置く小さな切替ボタン(押してもドラッグや列クリックは発生させない)
+      const levelBtn = (status, level, color) => {
+        const def = level === "collapsed"
+          ? { Ic: Minus, title: "簡易表示にする(右側に名前と件数だけ表示)" }
+          : level === "hidden"
+            ? { Ic: EyeOff, title: "非表示にする(右側の「非表示」からいつでも戻せます)" }
+            : { Ic: Eye, title: "通常表示に戻す" };
+        return (
+          <button
+            key={level}
+            type="button"
+            className="board-level-btn"
+            title={def.title}
+            aria-label={def.title}
+            draggable={false}
+            onMouseDown={(e) => e.stopPropagation()}
+            onDragStart={(e) => { e.preventDefault(); e.stopPropagation(); }}
+            onClick={(e) => { e.stopPropagation(); onSetStatusLevel && onSetStatusLevel(status, level); }}
+            style={{ width: 22, height: 22, flex: "0 0 22px", display: "inline-flex", alignItems: "center", justifyContent: "center", border: "none", borderRadius: 5, background: "transparent", color: color || "inherit", cursor: "pointer", padding: 0 }}
+          >
+            <def.Ic size={13} />
+          </button>
+        );
+      };
 
       const byStatus = useMemo(() => {
         const map = {};
@@ -5442,7 +5474,9 @@
       // 画面内によりたくさんの列・カードが収まるようにするための倍率。
       const scaleFactor = (Number(scale) || 100) / 100;
       const f = (base, min) => Math.max(min ?? Math.round(base * 0.7), Math.round(base * scaleFactor));
-      const boardColDynamic = { width: f(260, 190), flex: `0 0 ${f(260, 190)}px`, maxHeight: "calc(100vh - var(--top-h, 170px) - 76px)" };
+      // 上部に簡易表示の帯があるときは、その高さ(約46px)だけ列を低くして画面内に収める
+      const hasLevelStrip = collapsedStatuses.length > 0 || (!!onSetStatusLevel && hiddenStatuses.length > 0);
+      const boardColDynamic = { width: f(260, 190), flex: `0 0 ${f(260, 190)}px`, maxHeight: `calc(100vh - var(--top-h, 170px) - ${hasLevelStrip ? 128 : 76}px)` };
       const boardColHeadDynamic = { padding: `${f(10, 6)}px ${f(12, 8)}px` };
       const boardColTitleDynamic = { fontSize: f(12.5, 10.5) };
       const boardColCountDynamic = { fontSize: f(11, 9.5), padding: `${f(1, 1)}px ${f(7, 5)}px` };
@@ -5460,6 +5494,52 @@
       return (
         <div style={styles.boardOuterRow}>
           <div style={styles.boardWrap}>
+            {(collapsedStatuses.length > 0 || (onSetStatusLevel && hiddenStatuses.length > 0)) && (
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, margin: "0 0 2px" }}>
+                {collapsedStatuses.length > 0 && <span style={{ fontSize: 11, color: inkDim, letterSpacing: "0.04em", marginRight: 2 }}>簡易表示</span>}
+                {collapsedStatuses.map((status) => (
+                  <div
+                    key={status}
+                    style={{ ...styles.boardCollapsedChip, ...(overStatus === status ? styles.boardCollapsedRowDragOver : {}) }}
+                    onClick={() => onExpandStatus(status)}
+                    onDragOver={(e) => { e.preventDefault(); if (dragCardId) setOverStatus(status); }}
+                    onDragLeave={() => setOverStatus(prev => (prev === status ? null : prev))}
+                    onDrop={(e) => { onColumnDrop(e, status); setOverStatus(null); }}
+                    title="クリックで通常表示に戻す（ここにドラッグしてタスクを移動することもできます）"
+                  >
+                    <span style={{ ...styles.boardCollapsedDot, background: getColor(status, statuses.indexOf(status)) }} />
+                    <span style={{ fontSize: 12, color: "var(--clrc7c1b3)", whiteSpace: "nowrap" }}>{status}</span>
+                    <span style={styles.boardColCount}>{byStatus.map[status]?.length || 0}</span>
+                    {onSetStatusLevel && levelBtn(status, "hidden", "var(--clr8f8a7c)")}
+                  </div>
+                ))}
+                {onSetStatusLevel && hiddenStatuses.length > 0 && (
+                  <React.Fragment>
+                    <button
+                      type="button"
+                      onClick={() => setShowHiddenList(v => !v)}
+                      style={{ ...styles.boardCollapsedChip, background: "transparent", color: inkDim, fontSize: 11.5, marginLeft: collapsedStatuses.length ? 6 : 0 }}
+                      title="非表示にした列(クリックで開閉)"
+                    >
+                      <EyeOff size={12} /> 非表示 {hiddenStatuses.length} {showHiddenList ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                    {showHiddenList && hiddenStatuses.map(status => (
+                      <div
+                        key={status}
+                        style={{ ...styles.boardCollapsedChip, opacity: 0.7, borderStyle: "dashed" }}
+                        onClick={() => onSetStatusLevel(status, "visible")}
+                        title="クリックで通常表示に戻す"
+                      >
+                        <span style={{ ...styles.boardCollapsedDot, background: getColor(status, statuses.indexOf(status)) }} />
+                        <span style={{ fontSize: 12, color: "var(--clrc7c1b3)", whiteSpace: "nowrap" }}>{status}</span>
+                        <span style={styles.boardColCount}>{byStatus.map[status]?.length || 0}</span>
+                        {levelBtn(status, "collapsed", "var(--clr8f8a7c)")}
+                      </div>
+                    ))}
+                  </React.Fragment>
+                )}
+              </div>
+            )}
             {crowded && (
               <div style={{ fontSize: 12, color: "var(--clrc7c1b3)", margin: "0 0 8px", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 「{crowded[0]}」が {crowded[1]} 件あります。列の中でスクロールするより、グリッド表示のほうが一覧しやすくなります。
@@ -5493,6 +5573,12 @@
                       {status}
                     </span>
                     <span style={{ ...styles.boardColCount, ...boardColCountDynamic, background: "rgba(0,0,0,0.18)", color: readableTextOn(getColor(status, statuses.indexOf(status))) }}>{byStatus.map[status]?.length || 0}</span>
+                    {onSetStatusLevel && (
+                      <span style={{ display: "inline-flex", gap: 1, marginLeft: 2 }}>
+                        {levelBtn(status, "collapsed", readableTextOn(getColor(status, statuses.indexOf(status))))}
+                        {levelBtn(status, "hidden", readableTextOn(getColor(status, statuses.indexOf(status))))}
+                      </span>
+                    )}
                   </div>
                   <div style={{ ...styles.boardColBody, ...boardColBodyDynamic }}>
                     {(byStatus.map[status] || []).map(r => (
@@ -5552,26 +5638,6 @@
             )}
           </div>
 
-          {collapsedStatuses.length > 0 && (
-            <div style={styles.boardCollapsedPanel}>
-              <div style={styles.boardCollapsedTitle}>簡易表示中</div>
-              {collapsedStatuses.map((status) => (
-                <div
-                  key={status}
-                  style={{ ...styles.boardCollapsedRow, ...(overStatus === status ? styles.boardCollapsedRowDragOver : {}) }}
-                  onClick={() => onExpandStatus(status)}
-                  onDragOver={(e) => { e.preventDefault(); if (dragCardId) setOverStatus(status); }}
-                  onDragLeave={() => setOverStatus(prev => (prev === status ? null : prev))}
-                  onDrop={(e) => { onColumnDrop(e, status); setOverStatus(null); }}
-                  title="クリックで通常表示に戻す（ここにドラッグしてタスクを移動することもできます）"
-                >
-                  <span style={{ ...styles.boardCollapsedDot, background: getColor(status, statuses.indexOf(status)) }} />
-                  <span style={styles.boardCollapsedName}>{status}</span>
-                  <span style={styles.boardColCount}>{byStatus.map[status]?.length || 0}</span>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       );
     }
@@ -8020,6 +8086,10 @@
         borderRadius: 10, padding: 12,
       },
       boardCollapsedTitle: { fontSize: 11, color: inkDim, marginBottom: 8, letterSpacing: "0.04em" },
+      boardCollapsedChip: {
+        display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 4px 3px 9px", minHeight: 30, borderRadius: 999, cursor: "pointer",
+        background: paperRaised, border: `1px solid ${rule}`,
+      },
       boardCollapsedRow: {
         display: "flex", alignItems: "center", gap: 7, padding: "7px 6px", borderRadius: 6, cursor: "pointer",
       },
