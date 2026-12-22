@@ -245,7 +245,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.2.0";
+    const APP_VERSION = "1.2.1";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -4232,15 +4232,55 @@
         if (files.length === 0) return;
         setItems(prev => [...prev, ...files.map(f => ({ id: uid(), file: f, name: f.name || "貼り付けた画像.png", size: f.size }))]);
       };
+      // クリップボードの画像に分かりやすい名前を付ける(例: スクショ_1222_1530.png)
+      const renameClipFile = (blob, i = 0) => {
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const ext = ((blob.type || "image/png").split("/")[1] || "png").replace("jpeg", "jpg");
+        const stamp = `${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+        return new File([blob], `スクショ_${stamp}${i ? "_" + (i + 1) : ""}.${ext}`, { type: blob.type || "image/png" });
+      };
+      // 「クリップボードから貼り付け」ボタン: iPhoneでは押したあとに出る「ペースト」をタップすると取り込まれる
+      const [clipBusy, setClipBusy] = useState(false);
+      const pasteFromClipboard = async () => {
+        if (!navigator.clipboard) { alert("このブラウザはクリップボードの読み取りに対応していません。下の文章欄を長押しして「ペースト」を試してください"); return; }
+        setClipBusy(true);
+        try {
+          let got = 0;
+          if (navigator.clipboard.read) {
+            const clipItems = await navigator.clipboard.read();
+            const files = [];
+            let text = "";
+            for (const ci of clipItems) {
+              const imgType = ci.types.find(t => t.startsWith("image/"));
+              if (imgType) { files.push(renameClipFile(await ci.getType(imgType), files.length)); continue; }
+              if (ci.types.includes("text/plain")) text += (text ? "\n" : "") + (await (await ci.getType("text/plain")).text());
+            }
+            if (files.length) { addFiles(files); got += files.length; }
+            if (text.trim()) { setPasteText(prev => (prev ? prev + "\n" : "") + text.trim()); got++; }
+          } else if (navigator.clipboard.readText) {
+            const text = await navigator.clipboard.readText();
+            if (text.trim()) { setPasteText(prev => (prev ? prev + "\n" : "") + text.trim()); got++; }
+          }
+          if (!got) alert("クリップボードに画像や文章がありませんでした。スクショを撮って「コピー」してから押してください");
+        } catch (e) {
+          if (e && e.name === "NotAllowedError") return; // 「ペースト」を押さずに閉じた場合など
+          alert("クリップボードを読み取れませんでした: " + (e.message || e) + "\n下の文章欄を長押しして「ペースト」でも貼り付けられます");
+        } finally {
+          setClipBusy(false);
+        }
+      };
 
       // 画像やファイルの貼り付け(Ctrl+V / 長押しペースト)。文字の貼り付けは下の欄に任せる
       useEffect(() => {
         if (phase !== "pick") return;
         const onPaste = (e) => {
-          const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+          const cd = e.clipboardData;
+          let files = Array.from((cd && cd.files) || []);
+          if (!files.length && cd && cd.items) files = Array.from(cd.items).filter(it => it.kind === "file").map(it => it.getAsFile()).filter(Boolean);
           if (files.length) {
             e.preventDefault();
-            addFiles(files.map((f, i) => (f.name && f.name !== "image.png") ? f : new File([f], `貼り付け画像${i + 1}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type })));
+            addFiles(files.map(f => (f.name && !/^image\.(png|jpe?g|gif|webp|heic)$/i.test(f.name)) ? f : renameClipFile(f)));
           }
         };
         window.addEventListener("paste", onPaste);
@@ -4360,10 +4400,20 @@
                 <input ref={fileInputRef} type="file" multiple accept={DOC_ACCEPT} style={{ display: "none" }} onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
                 <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
 
-                {isTouch && (
-                  <button type="button" style={{ ...styles.ghostBtn, width: "100%", justifyContent: "center", marginTop: 8, minHeight: 44, fontSize: 14 }} disabled={phase !== "pick"} onClick={() => cameraInputRef.current?.click()}>
-                    カメラで撮影する
+                <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                  <button type="button" style={{ ...styles.ghostBtn, flex: 1, justifyContent: "center", minHeight: 44, fontSize: 14, fontWeight: 700 }} disabled={phase !== "pick" || clipBusy} onClick={pasteFromClipboard}>
+                    {clipBusy ? <RefreshCw size={15} className="spin-icon" /> : <CopyIcon size={15} />} クリップボードから貼り付け
                   </button>
+                  {isTouch && (
+                    <button type="button" style={{ ...styles.ghostBtn, flex: "0 0 auto", justifyContent: "center", minHeight: 44, fontSize: 14 }} disabled={phase !== "pick"} onClick={() => cameraInputRef.current?.click()}>
+                      カメラ
+                    </button>
+                  )}
+                </div>
+                {isTouch && (
+                  <div style={{ fontSize: 11, color: "var(--clr8f8a7c)", marginTop: 6, lineHeight: 1.5 }}>
+                    iPhone: スクショ → 左下のサムネイルをタップ → 完了 →「コピーして削除」で写真に残さずコピーできます
+                  </div>
                 )}
 
                 {items.length > 0 && (
