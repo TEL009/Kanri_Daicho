@@ -247,7 +247,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.2.4";
+    const APP_VERSION = "1.2.6";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -505,6 +505,23 @@
     const AUTO_STATUS_TERMINAL = ["対応終了分", "やらない"];
     // クイック登録などで拠点名・種別だけ先に登録し、日程がまだ1つも入っていない案件を「未整理」として扱う
     const isUnorganized = (r) => !r.visitDate && !r.precheckDate && !r.workDate && !r.honkouseiDate;
+    // ---- 「見積提出」の長期滞留(30日以上動きなし)判定 ----
+    // ステータスが変わった日(statusChangedAt)を基準に経過日数を数える。未設定の古いデータは受付日(receivedDate)で代用し、
+    // どちらも無ければ判定しない(null = 通常枠に置く)
+    const STALE_STATUS = "見積提出";
+    const STALE_DAYS = 30;       // これ以上経過したら下部の「1ヶ月以上経過」欄へ
+    const AGE_BADGE_DAYS = 14;   // これ以上経過したらカードに「〇日経過」を表示
+    const statusAgeDays = (r) => {
+      const base = (r && (r.statusChangedAt || r.receivedDate)) || "";
+      if (!base) return null;
+      const d = new Date(String(base).slice(0, 10) + "T00:00:00");
+      if (Number.isNaN(d.getTime())) return null;
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      return Math.max(0, Math.floor((today - d) / 86400000));
+    };
+    const isStaleRecord = (r) => { const a = statusAgeDays(r); return a !== null && a >= STALE_DAYS; };
+    // ステータスが前と変わっていたら、変更日(statusChangedAt)を今日にして返す
+    const withStatusStamp = (prev, next) => (prev && prev.status === next.status) ? next : { ...next, statusChangedAt: toISODate(new Date()) };
     // NSS・メーカーは複数選択に対応。旧データ(単一の r.tag 文字列)との互換のため、
     // 常にこの関数経由で配列として取得する。
     // 種別の短い表示名(列幅が狭い所での文字切れ防止)
@@ -1143,6 +1160,10 @@
           targetRecord = { ...rec, id: uid(), kind: currentKind, status: rec.status || defaultStatus, equipmentSheets: rec.equipmentSheets || [], attachments: rec.attachments || [], receivedDate: rec.receivedDate || toISODate(new Date()) };
         }
         targetRecord = computeAutoStatus(targetRecord, validStatuses, kinds);
+        // 新規作成時、または既存レコードのステータスが前回と変わった時は、ステータス変更日を今日にする(変わっていなければ前回の日付を引き継ぐ)
+        const prevRec = rec.id ? records.find(r => r.id === rec.id) : null;
+        if (!prevRec || prevRec.status !== targetRecord.status) targetRecord = { ...targetRecord, statusChangedAt: toISODate(new Date()) };
+        else targetRecord = { ...targetRecord, statusChangedAt: prevRec.statusChangedAt || "" };
         nextRecords = rec.id ? records.map(r => r.id === rec.id ? targetRecord : r) : [...records, targetRecord];
         setRecords(nextRecords);
         markRecentlyEdited(targetRecord.id);
@@ -1198,9 +1219,10 @@
         let nextRecords = [];
         if (field === "kind") {
           const nextStatuses = getStatusesForKind(value);
-          nextRecords = records.map(r => r.id === id ? { ...r, [field]: value, status: nextStatuses.includes(r.status) ? r.status : nextStatuses[0] } : r);
+          nextRecords = records.map(r => r.id === id ? withStatusStamp(r, { ...r, [field]: value, status: nextStatuses.includes(r.status) ? r.status : nextStatuses[0] }) : r);
         } else {
-          nextRecords = records.map(r => r.id === id ? { ...r, [field]: value } : r);
+          // field === "status"(見積書添付による自動「見積提出」遷移もここを通る)でステータスが変わったら変更日を記録
+          nextRecords = records.map(r => r.id === id ? withStatusStamp(r, { ...r, [field]: value }) : r);
         }
         setRecords(nextRecords);
         markRecentlyEdited(id);
@@ -1309,6 +1331,7 @@
             tags: [], tag: "", equipmentSheets: [], attachments: atts.map(a => ({ ...a, id: uid() })),
             receivedDate: rec.receivedDate || toISODate(new Date()), receivedTime: "",
             visitEndDate: "", workEndDate: "", precheckEndDate: "", honkouseiEndDate: "",
+            statusChangedAt: toISODate(new Date()),
           };
           return computeAutoStatus(base, statuses, kinds);
         });
@@ -1395,7 +1418,7 @@
 
       const moveRecordStatus = (recordId, newStatus) => {
         pushUndo();
-        const nextRecords = records.map(r => r.id === recordId ? { ...r, status: newStatus } : r);
+        const nextRecords = records.map(r => r.id === recordId ? withStatusStamp(r, { ...r, status: newStatus }) : r);
         setRecords(nextRecords);
         markRecentlyEdited(recordId);
         autoSyncToCloud(nextRecords);
@@ -4685,6 +4708,7 @@
     // ステータス移動はドラッグ&ドロップの代わりに、カード内のプルダウンで行う。
     function MobileBoardView({ records, statuses, onEdit, onMoveStatus, getColor }) {
       const [openStatus, setOpenStatus] = useState(null);
+      const [mStaleOpen, setMStaleOpen] = useState(false); // 「見積提出」の「1ヶ月以上経過」欄の開閉
 
       // 階層(ステータス一覧 → 各ステータスの案件一覧)の移動を、ブラウザの履歴と連動させる。
       //  ・開くとき履歴を1つ積む → スマホの戻る操作(端からのスワイプ/戻るボタン)で一覧に戻れる(アプリ自体からは出ない)
@@ -4751,12 +4775,17 @@
               <div style={{ textAlign: "center", color: "var(--clr8f8a7c)", fontSize: 13, padding: "30px 0" }}>該当する案件がありません</div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {items.map(r => (
-                  <div key={r.id} style={{ padding: "10px 12px", borderRadius: 10, border: "1px solid var(--clr3a352b)", background: "var(--clr1c1a15)" }}>
+                {(() => {
+                  const renderMobileCard = (r, dim = false) => (
+                  <div key={r.id} style={{ padding: "10px 12px", borderRadius: 10, border: "1px solid var(--clr3a352b)", background: "var(--clr1c1a15)", opacity: dim ? 0.65 : 1 }}>
                     <div onClick={() => onEdit(r)} style={{ cursor: "pointer" }}>
                       <div style={{ fontSize: 14, fontWeight: 600, color: "var(--clre9e4d8)" }}>
                         {r.subject || "（無題）"}
                         {isUnorganized(r) && <span style={styles.unorganizedBadge}>未整理</span>}
+                        {r.status === STALE_STATUS && (() => {
+                          const age = statusAgeDays(r);
+                          return age !== null && age >= AGE_BADGE_DAYS ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 500, color: "var(--clr8f8a7c)" }}>{age}日経過</span> : null;
+                        })()}
                       </div>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 5, marginTop: 5 }}>
                         {r.kind && <span style={{ fontSize: 10.5, padding: "1px 6px", borderRadius: 5, background: getColor(r.kind, 0), color: "var(--clrf4efe3)" }}>{r.kind}</span>}
@@ -4780,7 +4809,27 @@
                       {statuses.map(s => <option key={s} value={s}>{s}</option>)}
                     </select>
                   </div>
-                ))}
+                  );
+                  if (openStatus !== STALE_STATUS) return items.map(r => renderMobileCard(r));
+                  // 「見積提出」は30日以上経過した案件を下部の折りたたみ欄へ
+                  const fresh = items.filter(r => !isStaleRecord(r));
+                  const stale = items.filter(r => isStaleRecord(r));
+                  return (
+                    <React.Fragment>
+                      {fresh.map(r => renderMobileCard(r))}
+                      {stale.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setMStaleOpen(v => !v)}
+                          style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", padding: "10px 4px", border: "none", borderTop: "1px dashed var(--clr3a352b)", background: "transparent", color: "var(--clr8f8a7c)", fontSize: 13, textAlign: "left" }}
+                        >
+                          {mStaleOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />} 1ヶ月以上経過（{stale.length}件）
+                        </button>
+                      )}
+                      {stale.length > 0 && mStaleOpen && stale.map(r => renderMobileCard(r, true))}
+                    </React.Fragment>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -5382,6 +5431,7 @@
     function BoardView({ onDuplicate, onSetLayout, records, codes, tags, statuses, statusVisibility, layout, scale, onEdit, onDelete, onOpenEquip, onMoveStatus, onReorderStatuses, onExpandStatus, onSetStatusLevel, getColor }) {
       const [dragCardId, setDragCardId] = useState(null);
       const [showHiddenList, setShowHiddenList] = useState(false);
+      const [staleOpen, setStaleOpen] = useState(false); // 「見積提出」列の「1ヶ月以上経過」欄(既定は折りたたみ)
       const [panelMin, setPanelMin] = useState(() => { try { return localStorage.getItem("kousei:board-panel-min") === "1"; } catch (e) { return false; } });
       useEffect(() => { try { localStorage.setItem("kousei:board-panel-min", panelMin ? "1" : "0"); } catch (e) {} }, [panelMin]);
       const [dragStatus, setDragStatus] = useState(null);
@@ -5487,6 +5537,51 @@
       const boardCardContentDynamic = { fontSize: f(11.5, 10) };
       const scrollGapDynamic = { gap: f(12, 8) };
 
+      // ボードのカード1枚(dim=true は「1ヶ月以上経過」欄の落ち着いた表示)
+      const renderBoardCard = (r, dim = false) => (
+                      <div key={r.id} className="board-card-container" style={dim ? { opacity: 0.65 } : undefined}>
+                        {onDuplicate && (
+                          <button
+                            className="board-card-copy"
+                            style={{ ...styles.iconBtnSm, background: "var(--clr191712)" }}
+                            onClick={(e) => { e.stopPropagation(); onDuplicate(r); }}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            draggable={false}
+                            title="このカードをコピーして新規登録(日付・ステータスは初期化)"
+                          >
+                            <CopyIcon size={12} />
+                          </button>
+                        )}
+                        <div
+                          style={{ ...styles.boardCard, ...boardCardDynamic, ...(dragCardId === r.id ? styles.boardCardDragging : {}) }}
+                          draggable
+                          onDragStart={(e) => onCardDragStart(e, r.id)}
+                          onDragEnd={() => setDragCardId(null)}
+                          onClick={() => onEdit(r)}
+                        >
+                          <div style={{ ...styles.boardCardTitle, ...boardCardTitleDynamic }}>
+                            {r.subject || "（無題）"}
+                            {isUnorganized(r) && <span style={styles.unorganizedBadge}>未整理</span>}
+                            {r.status === STALE_STATUS && (() => {
+                              const age = statusAgeDays(r);
+                              return age !== null && age >= AGE_BADGE_DAYS
+                                ? <span style={{ marginLeft: 6, fontSize: f(10, 9), fontWeight: 500, color: "var(--clr8f8a7c)", whiteSpace: "nowrap" }} title="見積提出になってからの経過日数">{age}日経過</span>
+                                : null;
+                            })()}
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 4 }}>
+                            {r.kind && <span style={{ ...styles.pill, ...pillDynamic, background: getColor(r.kind, 0), padding: "1px 5px" }}>{r.kind}</span>}
+                            {r.customer && <span style={{ ...styles.pill, ...pillDynamic, background: getColor(r.customer, 0), padding: "1px 5px" }}>{r.customer}</span>}
+                          </div>
+                          {r.content ? (
+                            <div style={{ ...styles.boardCardContent, ...boardCardContentDynamic }}>{r.content}</div>
+                          ) : (
+                            <div style={{ fontSize: f(11, 9.5), color: "var(--clr605a49)" }}>内容未記入</div>
+                          )}
+                        </div>
+                      </div>
+      );
+
       const crowded = layout !== "grid" && onSetLayout
         ? fullStatuses.map(st => [st, (byStatus.map[st] || []).length]).filter(([, n]) => n >= 10).sort((a, b) => b[1] - a[1])[0]
         : null;
@@ -5535,43 +5630,28 @@
                     )}
                   </div>
                   <div style={{ ...styles.boardColBody, ...boardColBodyDynamic }}>
-                    {(byStatus.map[status] || []).map(r => (
-                      <div key={r.id} className="board-card-container">
-                        {onDuplicate && (
-                          <button
-                            className="board-card-copy"
-                            style={{ ...styles.iconBtnSm, background: "var(--clr191712)" }}
-                            onClick={(e) => { e.stopPropagation(); onDuplicate(r); }}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            draggable={false}
-                            title="このカードをコピーして新規登録(日付・ステータスは初期化)"
-                          >
-                            <CopyIcon size={12} />
-                          </button>
-                        )}
-                        <div
-                          style={{ ...styles.boardCard, ...boardCardDynamic, ...(dragCardId === r.id ? styles.boardCardDragging : {}) }}
-                          draggable
-                          onDragStart={(e) => onCardDragStart(e, r.id)}
-                          onDragEnd={() => setDragCardId(null)}
-                          onClick={() => onEdit(r)}
-                        >
-                          <div style={{ ...styles.boardCardTitle, ...boardCardTitleDynamic }}>
-                            {r.subject || "（無題）"}
-                            {isUnorganized(r) && <span style={styles.unorganizedBadge}>未整理</span>}
-                          </div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 4 }}>
-                            {r.kind && <span style={{ ...styles.pill, ...pillDynamic, background: getColor(r.kind, 0), padding: "1px 5px" }}>{r.kind}</span>}
-                            {r.customer && <span style={{ ...styles.pill, ...pillDynamic, background: getColor(r.customer, 0), padding: "1px 5px" }}>{r.customer}</span>}
-                          </div>
-                          {r.content ? (
-                            <div style={{ ...styles.boardCardContent, ...boardCardContentDynamic }}>{r.content}</div>
-                          ) : (
-                            <div style={{ fontSize: f(11, 9.5), color: "var(--clr605a49)" }}>内容未記入</div>
+                    {status === STALE_STATUS ? (() => {
+                      // 「見積提出」列だけ2段構成: 上=30日未満 / 下=30日以上(既定で折りたたみ)
+                      const list = byStatus.map[status] || [];
+                      const fresh = list.filter(r => !isStaleRecord(r));
+                      const stale = list.filter(r => isStaleRecord(r));
+                      return (
+                        <React.Fragment>
+                          {fresh.map(r => renderBoardCard(r))}
+                          {stale.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setStaleOpen(v => !v)}
+                              style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", padding: "6px 8px", marginTop: fresh.length ? 4 : 0, border: "none", borderTop: "1px dashed var(--clr3a352b)", background: "transparent", color: "var(--clr8f8a7c)", fontSize: f(11.5, 10), cursor: "pointer", textAlign: "left" }}
+                              title="見積提出のまま30日以上動きがない案件"
+                            >
+                              {staleOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 1ヶ月以上経過（{stale.length}件）
+                            </button>
                           )}
-                        </div>
-                      </div>
-                    ))}
+                          {stale.length > 0 && staleOpen && stale.map(r => renderBoardCard(r, true))}
+                        </React.Fragment>
+                      );
+                    })() : (byStatus.map[status] || []).map(r => renderBoardCard(r))}
                   </div>
                 </div>
               ))}
