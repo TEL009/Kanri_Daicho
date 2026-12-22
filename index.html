@@ -245,7 +245,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.1.2";
+    const APP_VERSION = "1.2.0";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -689,6 +689,7 @@
       const [view, setView] = useState("board");
       const [showForm, setShowForm] = useState(false);
       const [showQuickAdd, setShowQuickAdd] = useState(false);
+      const [showDocRead, setShowDocRead] = useState(false);
       const [quickMode, setQuickMode] = useState("manual"); // "manual"(手入力のクイック入力) | "voice"(音声入力)
       const [editing, setEditing] = useState(null);
       const [showImport, setShowImport] = useState(false);
@@ -1242,11 +1243,9 @@
       };
 
       // ファイルをGAS経由でGoogleドライブへアップロードする(base64で送信し、ファイルIDとプレビュー用URLを受け取る)
-      const uploadAttachment = async (recordId, currentAttachments, file) => {
-        if (!gasUrl.trim()) {
-          alert("先に「クラウド設定」でGASのURLを設定してください");
-          return null;
-        }
+      // ファイルをGoogleドライブへ送り、台帳に保持する添付情報(メタ情報)を返す。台帳への保存はしない
+      const uploadFileMeta = async (file) => {
+        if (!gasUrl.trim()) throw new Error("先に「クラウド設定」でGASのURLを設定してください");
         const dataBase64 = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
@@ -1268,7 +1267,7 @@
         const json = await res.json();
         if (json && json.status === "error") throw new Error(`GAS側エラー: ${json.error || "不明なエラー"}`);
         if (!json || !json.fileId) throw new Error(`アップロード結果の形式が不正です(受信内容: ${JSON.stringify(json)})`);
-        const attachment = {
+        return {
           id: uid(),
           name: file.name,
           mimeType: file.type || "",
@@ -1276,8 +1275,60 @@
           viewUrl: json.viewUrl || `https://drive.google.com/file/d/${json.fileId}/view`,
           uploadedAt: new Date().toISOString(),
         };
+      };
+
+      const uploadAttachment = async (recordId, currentAttachments, file) => {
+        if (!gasUrl.trim()) {
+          alert("先に「クラウド設定」でGASのURLを設定してください");
+          return null;
+        }
+        const attachment = await uploadFileMeta(file);
         saveAttachments(recordId, [...currentAttachments, attachment]);
         return attachment;
+      };
+
+      // 資料の読み取り結果をまとめて登録する(元資料は1回だけアップロードし、同じ資料から読んだ全案件に添付する)
+      const uploadSourceFiles = async (files) => {
+        const out = [];
+        for (const f of files || []) {
+          try { out.push({ ...(await uploadFileMeta(f)), category: "source" }); }
+          catch (e) { alert(`「${f.name}」の添付に失敗しました(案件の登録は続けます): ${e.message || e}`); }
+        }
+        return out;
+      };
+      const registerParsedRecords = async (list, files) => {
+        const atts = await uploadSourceFiles(files);
+        pushUndo();
+        const created = list.map(rec => {
+          const kindName = rec.kind || "校正";
+          const statuses = getStatusesForKind(kindName);
+          const base = {
+            ...rec, id: uid(), kind: kindName, status: statuses[0] || "",
+            tags: [], tag: "", equipmentSheets: [], attachments: atts.map(a => ({ ...a, id: uid() })),
+            receivedDate: rec.receivedDate || toISODate(new Date()), receivedTime: "",
+            visitEndDate: "", workEndDate: "", precheckEndDate: "", honkouseiEndDate: "",
+          };
+          return computeAutoStatus(base, statuses, kinds);
+        });
+        const nextRecords = [...records, ...created];
+        setRecords(nextRecords);
+        created.forEach(r => markRecentlyEdited(r.id));
+        autoSyncToCloud(nextRecords);
+        const addOpt = (setter, key) => {
+          const vals = Array.from(new Set(created.map(r => r[key]).filter(Boolean)));
+          if (vals.length) setter(prev => [...prev, ...vals.filter(v => !prev.includes(v))]);
+        };
+        addOpt(setCustomerOptions, "customer");
+        addOpt(setContactOptions, "contactName");
+        addOpt(setChargeOptions, "personInCharge");
+        addOpt(setModelOptions, "model");
+      };
+      // 読み取った1件を、通常の新規登録画面で開いて細かく直してから保存する
+      const openParsedInForm = async (rec, files) => {
+        const atts = await uploadSourceFiles(files);
+        setShowDocRead(false);
+        setEditing({ ...rec, id: undefined, attachments: atts, equipmentSheets: [] });
+        setShowForm(true);
       };
 
       const addTag = (name) => {
@@ -1858,7 +1909,9 @@
         subjects: Array.from(new Set([...codes.map(c => displayNameFor(c.name, c.code, dealerGroups)), ...records.map(r => r.subject)].filter(Boolean))).slice(0, 600),
         kinds: kinds.map(k => k.name),
         customers: customerOptions,
-      }), [codes, records, dealerGroups, kinds, customerOptions]);
+        contacts: contactOptions,
+        charges: chargeOptions,
+      }), [codes, records, dealerGroups, kinds, customerOptions, contactOptions, chargeOptions]);
 
       if (!ready) {
         return (
@@ -1885,6 +1938,7 @@
               setSearchQuery={setSearchQuery}
               onAdd={() => { setQuickMode("manual"); setShowQuickAdd(true); }}
               onAddVoice={() => { setQuickMode("voice"); setShowQuickAdd(true); }}
+              onAddDoc={() => setShowDocRead(true)}
               onEdit={(r) => { setEditing(r); setShowForm(true); }}
               onDelete={deleteRecord}
               onOpenEquip={(r) => setShowEquip(r)}
@@ -1959,6 +2013,9 @@
               </button>
               <button style={{ ...styles.ghostBtn, padding: "7px 13px", fontWeight: 600 }} onClick={() => { setQuickMode("voice"); setShowQuickAdd(true); }} title="話すだけで件名・種別・得意先・内容を入力">
                 <MicSvg size={15} /> 音声入力
+              </button>
+              <button style={{ ...styles.ghostBtn, padding: "7px 13px", fontWeight: 600 }} onClick={() => setShowDocRead(true)} title="写真・PDF・Excel・メールなどから件名・種別・得意先・内容・日程を読み取って登録">
+                <ScanSvg size={15} /> 読み取り
               </button>
               <div style={styles.viewToggle}>
                 <button
@@ -2318,6 +2375,7 @@
               onReorderKinds={reorderKindList}
               onReorderStatuses={reorderStatuses}
               onUploadAttachment={uploadAttachment}
+              onUploadFileMeta={uploadFileMeta}
               onSaveAttachments={saveAttachments}
               onUpdateField={updateRecordField}
               onRemoveCustomerOption={removeCustomerOption}
@@ -2347,6 +2405,19 @@
               onRenameCustomerOption={renameCustomerOption}
               onSave={(payload) => { saveRecord(payload); setShowQuickAdd(false); }}
               onCancel={() => setShowQuickAdd(false)}
+            />
+          )}
+
+          {showDocRead && (
+            <DocReadModal
+              gasUrl={gasUrl}
+              dictionary={voiceDictionary}
+              kinds={kinds}
+              codes={codes}
+              dealerGroups={dealerGroups}
+              onClose={() => setShowDocRead(false)}
+              onOpenOne={(rec, files) => openParsedInForm(rec, files).catch(e => alert("開けませんでした: " + (e.message || e)))}
+              onRegister={registerParsedRecords}
             />
           )}
 
@@ -3903,6 +3974,525 @@
       );
     }
 
+    // ================= 資料の読み取り(画像・PDF・Excel・Word・メール・テキスト → 受付台帳の項目) =================
+    // 資料をGASへ送り、Geminiで案件を抽出する。自動登録はせず、確認画面で直してから登録する。
+    const DOC_MAX_FILE_BYTES = 12 * 1024 * 1024;   // 1ファイルあたりの上限(そのまま送る形式: PDF・HEICなど)
+    const DOC_MAX_TOTAL_B64 = 17 * 1024 * 1024;    // 1回の読み取りで送る合計(base64)の上限
+    const DOC_IMG_MAX_SIDE = 2000;                 // 写真は長辺2000pxに縮小してから送る(文字は十分読める)
+    const DOC_ACCEPT = "image/*,.heic,.heif,.pdf,.xlsx,.xlsm,.xls,.csv,.ods,.docx,.txt,.eml,.html,.htm,.md,.json,.tsv,.msg";
+
+    const fileExt = (name) => (String(name || "").match(/\.([^.]+)$/) || [, ""])[1].toLowerCase();
+    const readAsText = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result || "")); r.onerror = rej; r.readAsText(file); });
+    const readAsArrayBuffer = (file) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsArrayBuffer(file); });
+
+    // Word(.docx)の本文抽出用ライブラリは、使うときだけ読み込む
+    let mammothPromise = null;
+    function loadMammoth() {
+      if (window.mammoth) return Promise.resolve(window.mammoth);
+      if (!mammothPromise) {
+        mammothPromise = new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.src = "https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js";
+          s.onload = () => (window.mammoth ? resolve(window.mammoth) : reject(new Error("Word読込ライブラリを読み込めませんでした")));
+          s.onerror = () => { mammothPromise = null; reject(new Error("Word読込ライブラリを読み込めませんでした(通信を確認してください)")); };
+          document.head.appendChild(s);
+        });
+      }
+      return mammothPromise;
+    }
+
+    // 写真を縮小してJPEGにする。ブラウザで開けない形式(ChromeでのHEICなど)は null を返し、元のまま送る
+    function downscaleImage(file) {
+      return new Promise((resolve) => {
+        const url = URL.createObjectURL(file);
+        const img = new window.Image();
+        img.onload = () => {
+          try {
+            const scale = Math.min(1, DOC_IMG_MAX_SIDE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+            const w = Math.max(1, Math.round(img.naturalWidth * scale));
+            const h = Math.max(1, Math.round(img.naturalHeight * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+            URL.revokeObjectURL(url);
+            resolve(dataUrl.split(",")[1] || null);
+          } catch (e) { URL.revokeObjectURL(url); resolve(null); }
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+        img.src = url;
+      });
+    }
+
+    // ---- メール(.eml)の簡易デコード: 件名・差出人・日付と本文(text/plain優先、なければHTMLの文字だけ) ----
+    function decodeBytes(bytes, charset) {
+      const cs = String(charset || "utf-8").toLowerCase().replace(/^"|"$/g, "");
+      try { return new TextDecoder(cs).decode(bytes); } catch (e) { try { return new TextDecoder("utf-8").decode(bytes); } catch (e2) { return ""; } }
+    }
+    function b64ToBytes(s) {
+      const bin = atob(String(s).replace(/[^A-Za-z0-9+/=]/g, ""));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    function qpToBytes(s) {
+      const str = String(s).replace(/=\r?\n/g, "");
+      const out = [];
+      for (let i = 0; i < str.length; i++) {
+        if (str[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(str.substr(i + 1, 2))) { out.push(parseInt(str.substr(i + 1, 2), 16)); i += 2; }
+        else out.push(str.charCodeAt(i) & 0xff);
+      }
+      return new Uint8Array(out);
+    }
+    function decodeMimeWords(s) {
+      return String(s || "").replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, cs, enc, txt) => {
+        try { return decodeBytes(enc.toUpperCase() === "B" ? b64ToBytes(txt) : qpToBytes(txt.replace(/_/g, " ")), cs); } catch (e) { return txt; }
+      }).replace(/\?=\s+=\?/g, "?==?");
+    }
+    function splitMime(raw) {
+      const idx = raw.search(/\r?\n\r?\n/);
+      const headText = idx >= 0 ? raw.slice(0, idx) : raw;
+      const body = idx >= 0 ? raw.slice(idx).replace(/^\r?\n\r?\n/, "") : "";
+      const headers = {};
+      headText.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/).forEach(line => {
+        const m = line.match(/^([\w-]+):\s*(.*)$/);
+        if (m) headers[m[1].toLowerCase()] = m[2];
+      });
+      return { headers, body };
+    }
+    function mimeBodyText(part) {
+      const ct = part.headers["content-type"] || "text/plain";
+      const enc = (part.headers["content-transfer-encoding"] || "").toLowerCase();
+      const cs = (ct.match(/charset="?([^";\s]+)"?/i) || [, "utf-8"])[1];
+      const bm = ct.match(/boundary="?([^";]+)"?/i);
+      if (/multipart\//i.test(ct) && bm) {
+        const pieces = part.body.split("--" + bm[1]).slice(1).filter(p => !/^--/.test(p.trim()) && p.trim());
+        const subs = pieces.map(p => splitMime(p.replace(/^\r?\n/, "")));
+        const plain = subs.find(s => /text\/plain/i.test(s.headers["content-type"] || "text/plain") && !/attachment/i.test(s.headers["content-disposition"] || ""));
+        const pick = plain || subs.find(s => /multipart\//i.test(s.headers["content-type"] || "")) || subs.find(s => /text\/html/i.test(s.headers["content-type"] || ""));
+        return pick ? mimeBodyText(pick) : "";
+      }
+      let bytes;
+      if (enc === "base64") bytes = b64ToBytes(part.body);
+      else if (enc === "quoted-printable") bytes = qpToBytes(part.body);
+      else bytes = Uint8Array.from(part.body, ch => ch.charCodeAt(0) & 0xff);
+      let text = decodeBytes(bytes, cs);
+      if (/text\/html/i.test(ct)) {
+        try { text = new DOMParser().parseFromString(text, "text/html").body.innerText || text; } catch (e) {}
+      }
+      return text;
+    }
+    async function emlToText(file) {
+      // 文字コードを壊さないよう、1バイト=1文字(latin1)で読んでから自前でデコードする
+      const buf = new Uint8Array(await readAsArrayBuffer(file));
+      let raw = "";
+      for (let i = 0; i < buf.length; i += 8192) raw += String.fromCharCode.apply(null, buf.subarray(i, i + 8192));
+      const top = splitMime(raw);
+      const h = top.headers;
+      const head = [
+        h.subject ? "件名: " + decodeMimeWords(h.subject) : "",
+        h.from ? "差出人: " + decodeMimeWords(h.from) : "",
+        h.date ? "日付: " + h.date : "",
+      ].filter(Boolean).join("\n");
+      return (head + "\n\n" + mimeBodyText(top)).trim();
+    }
+
+    // 選んだ資料を、Geminiへ送れる形({mimeType,dataBase64} か {text})に変換する
+    async function fileToDocPart(file) {
+      const ext = fileExt(file.name);
+      const type = (file.type || "").toLowerCase();
+      const name = file.name || "資料";
+      if (ext === "msg") throw new Error(`「${name}」はOutlookの.msg形式のため読み取れません。メールを「名前を付けて保存」で.eml形式にするか、本文をコピーして貼り付けてください`);
+      // Excel / CSV / ODS: 全シートを表の文字(CSV)にして送る
+      if (["xlsx", "xlsm", "xls", "ods", "csv", "tsv"].includes(ext) || /spreadsheet|ms-excel|text\/csv/.test(type)) {
+        if (typeof XLSX === "undefined") throw new Error("Excel読込ライブラリが読み込まれていません");
+        let wb;
+        if (ext === "csv" || ext === "tsv" || type === "text/csv") wb = XLSX.read(await readAsText(file), { type: "string" });
+        else wb = XLSX.read(new Uint8Array(await readAsArrayBuffer(file)), { type: "array", cellDates: true });
+        const text = wb.SheetNames.map(sn => {
+          const csv = XLSX.utils.sheet_to_csv(wb.Sheets[sn], { blankrows: false, dateNF: "yyyy-mm-dd" });
+          return csv.trim() ? `# シート: ${sn}\n${csv}` : "";
+        }).filter(Boolean).join("\n\n");
+        if (!text.trim()) throw new Error(`「${name}」に文字が見つかりませんでした`);
+        return { name, text: text.slice(0, 200000) };
+      }
+      // Word(.docx): 本文の文字を取り出して送る
+      if (ext === "docx" || /wordprocessingml/.test(type)) {
+        const mammoth = await loadMammoth();
+        const r = await mammoth.extractRawText({ arrayBuffer: await readAsArrayBuffer(file) });
+        if (!r.value.trim()) throw new Error(`「${name}」に文字が見つかりませんでした`);
+        return { name, text: r.value.slice(0, 200000) };
+      }
+      // メール(.eml)
+      if (ext === "eml" || type === "message/rfc822") return { name, text: (await emlToText(file)).slice(0, 200000) };
+      // HTML: 画面に見える文字だけ
+      if (ext === "html" || ext === "htm" || type === "text/html") {
+        const html = await readAsText(file);
+        let t = html;
+        try { t = new DOMParser().parseFromString(html, "text/html").body.innerText || html; } catch (e) {}
+        return { name, text: t.slice(0, 200000) };
+      }
+      // テキスト類
+      if (type.startsWith("text/") || ["txt", "md", "json", "log"].includes(ext)) return { name, text: (await readAsText(file)).slice(0, 200000) };
+      // PDF: そのまま送る(Geminiが文字も図も読む)
+      if (ext === "pdf" || type === "application/pdf") {
+        if (file.size > DOC_MAX_FILE_BYTES) throw new Error(`「${name}」が大きすぎます(${Math.round(file.size / 1048576)}MB)。12MB以下にしてください`);
+        return { name, mimeType: "application/pdf", dataBase64: await blobToBase64(file) };
+      }
+      // 画像: 縮小してJPEGで送る。HEICなどブラウザで開けないものはそのまま送る
+      if (type.startsWith("image/") || ["heic", "heif", "jpg", "jpeg", "png", "webp", "gif", "bmp"].includes(ext)) {
+        const small = await downscaleImage(file);
+        if (small) return { name, mimeType: "image/jpeg", dataBase64: small };
+        if (file.size > DOC_MAX_FILE_BYTES) throw new Error(`「${name}」が大きすぎます。12MB以下にしてください`);
+        const mt = type || (ext === "heif" ? "image/heif" : ext === "heic" ? "image/heic" : "image/jpeg");
+        return { name, mimeType: mt, dataBase64: await blobToBase64(file) };
+      }
+      // 不明な形式: 文字として読めるなら文字で送る
+      const t = await readAsText(file);
+      const bad = (t.slice(0, 2000).match(/\uFFFD/g) || []).length;
+      if (t.trim() && bad < 20) return { name, text: t.slice(0, 200000) };
+      throw new Error(`「${name}」は読み取りに対応していない形式です(写真・PDF・Excel・Word・メール・テキストに対応)`);
+    }
+
+    // 読み取り結果を、台帳の項目(種別ごとの日程欄)に合わせて整える
+    function mapParsedToRecord(d, { kinds, codes, dealerGroups }) {
+      const kindDef = kinds.find(k => k.name === d.kind);
+      const kindName = kindDef ? kindDef.name : "";
+      const hit = d.subject ? codes.find(c => displayNameFor(c.name, c.code, dealerGroups) === d.subject || c.name === d.subject) : null;
+      const rec = {
+        subject: hit ? displayNameFor(hit.name, hit.code, dealerGroups) : (d.subject || ""),
+        code: hit ? hit.code : "",
+        kind: kindName,
+        customer: d.customer || "",
+        contactName: d.contactName || "",
+        personInCharge: d.personInCharge || "",
+        model: d.model || "",
+        serialYear: toHalfWidth(d.serialYear || ""),
+        content: d.content || "",
+        note: d.note || "",
+        receivedDate: toISODate(new Date()),
+        visitDate: "", visitTime: "", workDate: "", workTime: "",
+        precheckDate: "", precheckTime: "", honkouseiDate: "", honkouseiTime: "",
+      };
+      const dateMode = kindDef ? kindDef.dateMode : (kindName === "校正" || kindName === "修理・不具合対応" ? "double" : "single");
+      if (kindName === "校正") {
+        rec.precheckDate = d.visitDate || ""; rec.precheckTime = d.visitTime || "";
+        rec.honkouseiDate = d.workDate || ""; rec.honkouseiTime = d.workTime || "";
+      } else if (dateMode === "double") {
+        rec.visitDate = d.visitDate || ""; rec.visitTime = d.visitTime || "";
+        rec.workDate = d.workDate || ""; rec.workTime = d.workTime || "";
+      } else {
+        rec.visitDate = d.visitDate || d.workDate || "";
+        rec.visitTime = d.visitDate ? (d.visitTime || "") : (d.workTime || "");
+      }
+      return rec;
+    }
+
+    async function requestDocParse({ gasUrl, parts, dictionary }) {
+      const res = await fetch(String(gasUrl || "").trim(), {
+        method: "POST",
+        mode: "cors",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: "parseDocument", parts, dictionary, today: toISODate(new Date()) }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (json && json.status === "error" && /Invalid|不正|action/i.test(String(json.message || "")) && !json.error) {
+        throw new Error("GAS側が読み取りに未対応です。GASを最新のコードで「新バージョン」としてデプロイしてください");
+      }
+      if (!json || json.status !== "ok" || !json.data) throw new Error((json && (json.error || json.message)) || "解析結果の形式が不正です");
+      return Array.isArray(json.data.records) ? json.data.records : [];
+    }
+
+    const ScanSvg = ({ size = 16 }) => (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" /><path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+        <line x1="7" y1="9" x2="17" y2="9" /><line x1="7" y1="13" x2="17" y2="13" /><line x1="7" y1="17" x2="13" y2="17" />
+      </svg>
+    );
+
+    // 資料の読み取り画面。mode="fill" は新規登録フォームへ1件を流し込む用(結果の1件目を onFill に渡す)
+    function DocReadModal({ mode = "register", gasUrl, dictionary, kinds, codes, dealerGroups, onClose, onFill, onOpenOne, onRegister }) {
+      const [items, setItems] = useState([]);          // { id, file?, name, size, kind: "file" | "paste" }
+      const [pasteText, setPasteText] = useState("");
+      const [phase, setPhase] = useState("pick");      // pick | parsing | review
+      const [progress, setProgress] = useState("");
+      const [results, setResults] = useState([]);      // 台帳形式の候補 + { _id, _on }
+      const [attachSource, setAttachSource] = useState(true);
+      const [registering, setRegistering] = useState(false);
+      const [dragOver, setDragOver] = useState(false);
+      const fileInputRef = useRef(null);
+      const cameraInputRef = useRef(null);
+      const isTouch = typeof window !== "undefined" && window.matchMedia && window.matchMedia("(hover: none)").matches;
+
+      const addFiles = (list) => {
+        const files = Array.from(list || []).filter(f => f && f.size > 0);
+        if (files.length === 0) return;
+        setItems(prev => [...prev, ...files.map(f => ({ id: uid(), file: f, name: f.name || "貼り付けた画像.png", size: f.size }))]);
+      };
+
+      // 画像やファイルの貼り付け(Ctrl+V / 長押しペースト)。文字の貼り付けは下の欄に任せる
+      useEffect(() => {
+        if (phase !== "pick") return;
+        const onPaste = (e) => {
+          const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+          if (files.length) {
+            e.preventDefault();
+            addFiles(files.map((f, i) => (f.name && f.name !== "image.png") ? f : new File([f], `貼り付け画像${i + 1}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type })));
+          }
+        };
+        window.addEventListener("paste", onPaste);
+        return () => window.removeEventListener("paste", onPaste);
+      }, [phase]);
+
+      const readNow = async () => {
+        if (!gasUrl || !String(gasUrl).trim()) { alert("先に「クラウド設定」でGASのURLを設定してください"); return; }
+        if (items.length === 0 && !pasteText.trim()) { alert("読み取る資料を選ぶか、文章を貼り付けてください"); return; }
+        setPhase("parsing");
+        try {
+          const parts = [];
+          let total = 0;
+          for (let i = 0; i < items.length; i++) {
+            setProgress(`資料を準備中… (${i + 1}/${items.length}) ${items[i].name}`);
+            const part = await fileToDocPart(items[i].file);
+            total += part.dataBase64 ? part.dataBase64.length : 0;
+            if (total > DOC_MAX_TOTAL_B64) throw new Error("資料の合計サイズが大きすぎます。枚数を減らして、何回かに分けて読み取ってください");
+            parts.push(part);
+          }
+          if (pasteText.trim()) parts.push({ name: "貼り付けた文章", text: pasteText.trim().slice(0, 200000) });
+          setProgress("読み取り中…(資料の量により10〜40秒ほどかかります)");
+          const raw = await requestDocParse({ gasUrl, parts, dictionary });
+          const mapped = raw.map(d => ({ ...mapParsedToRecord(d, { kinds, codes, dealerGroups }), _id: uid(), _on: true }));
+          if (mapped.length === 0) {
+            alert("資料から依頼内容を読み取れませんでした。写真が暗い・小さい場合は撮り直すか、文章で貼り付けてみてください");
+            setPhase("pick");
+            return;
+          }
+          if (mode === "fill") { onFill(mapped[0], items.map(it => it.file)); return; }
+          setResults(mapped);
+          setPhase("review");
+        } catch (e) {
+          alert("読み取りに失敗しました: " + (e.message || e));
+          setPhase("pick");
+        } finally {
+          setProgress("");
+        }
+      };
+
+      const updateResult = (id, patch) => setResults(prev => prev.map(r => (r._id === id ? { ...r, ...patch } : r)));
+      const selected = results.filter(r => r._on);
+      const sourceFiles = items.map(it => it.file);
+
+      const register = async () => {
+        if (selected.length === 0) { alert("登録する案件にチェックを入れてください"); return; }
+        const noSubject = selected.find(r => !String(r.subject || "").trim());
+        if (noSubject) { alert("拠点名（件名）が空の案件があります。入力してから登録してください"); return; }
+        const noKind = selected.find(r => !r.kind);
+        if (noKind) { alert(`「${noKind.subject}」の種別を選んでください`); return; }
+        setRegistering(true);
+        try {
+          await onRegister(selected.map(({ _id, _on, ...r }) => r), attachSource ? sourceFiles : []);
+          onClose();
+        } catch (e) {
+          alert("登録に失敗しました: " + (e.message || e));
+        } finally {
+          setRegistering(false);
+        }
+      };
+
+      const lbl = { fontSize: 11, color: inkDim, marginBottom: 3 };
+      const inp = { ...styles.input, padding: "7px 9px", fontSize: isTouch ? 16 : 13 };
+      const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
+      const dateField = (r, dk, tk, label) => (
+        <div style={{ flex: "1 1 150px", minWidth: 0 }}>
+          <div style={lbl}>{label}</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input type="date" style={{ ...inp, flex: 1, minWidth: 0 }} value={r[dk] || ""} onChange={e => updateResult(r._id, { [dk]: e.target.value })} />
+            <input type="time" style={{ ...inp, width: 96, flex: "0 0 96px" }} value={r[tk] || ""} onChange={e => updateResult(r._id, { [tk]: e.target.value })} />
+          </div>
+        </div>
+      );
+      const dateLabels = (kindName) => {
+        if (kindName === "校正") return [["precheckDate", "precheckTime", "事前点検"], ["honkouseiDate", "honkouseiTime", "本校正"]];
+        const def = kinds.find(k => k.name === kindName);
+        const dm = def ? def.dateMode : (kindName === "修理・不具合対応" ? "double" : "single");
+        return dm === "double" ? [["visitDate", "visitTime", "訪問"], ["workDate", "workTime", "作業"]] : [["visitDate", "visitTime", "実施予定"]];
+      };
+      // 種別を変えたら、入っている日程を新しい種別の欄へ移す
+      const changeKind = (r, nextKind) => {
+        const d1 = r.precheckDate || r.visitDate || "", t1 = r.precheckDate ? r.precheckTime : r.visitTime;
+        const d2 = r.honkouseiDate || r.workDate || "", t2 = r.honkouseiDate ? r.honkouseiTime : r.workTime;
+        const base = { kind: nextKind, visitDate: "", visitTime: "", workDate: "", workTime: "", precheckDate: "", precheckTime: "", honkouseiDate: "", honkouseiTime: "" };
+        const [a, b] = dateLabels(nextKind);
+        base[a[0]] = d1 || (b ? "" : d2); base[a[1]] = d1 ? (t1 || "") : (b ? "" : (t2 || ""));
+        if (b) { base[b[0]] = d2; base[b[1]] = t2 || ""; }
+        updateResult(r._id, base);
+      };
+
+      return (
+        <div style={{ ...styles.overlay, zIndex: 70 }} onClick={() => { if (phase !== "parsing" && !registering) onClose(); }}>
+          <div style={{ ...styles.modal, maxWidth: phase === "review" ? 760 : 520, padding: "16px 18px 18px" }} onClick={e => e.stopPropagation()}>
+            <div style={{ ...styles.modalHead, marginBottom: 10 }}>
+              <div style={{ ...styles.modalTitle, display: "flex", alignItems: "center", gap: 8 }}><ScanSvg size={18} /> 資料から読み取り</div>
+              <button style={{ ...styles.iconBtn, width: 36, height: 36 }} onClick={onClose} disabled={phase === "parsing" || registering} aria-label="閉じる"><X size={18} /></button>
+            </div>
+
+            {phase !== "review" && (
+              <React.Fragment>
+                <div
+                  onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={e => { e.preventDefault(); setDragOver(false); addFiles(e.dataTransfer.files); }}
+                  onClick={() => phase === "pick" && fileInputRef.current?.click()}
+                  style={{
+                    border: `2px dashed ${dragOver ? "var(--clrc68a3d)" : "var(--clr3a352b)"}`, borderRadius: 10, padding: "18px 12px",
+                    textAlign: "center", cursor: phase === "pick" ? "pointer" : "default", background: dragOver ? "var(--clr26221a)" : "transparent",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "center", marginBottom: 6, color: "var(--clrc68a3d)" }}><Upload size={26} /></div>
+                  <div style={{ fontSize: 14, fontWeight: 700, color: "var(--clre9e4d8)" }}>{isTouch ? "タップして資料を選ぶ" : "ここにドロップ、またはクリックして選ぶ"}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--clr8f8a7c)", marginTop: 4, lineHeight: 1.5 }}>
+                    写真・スクショ・FAX・手書きメモ・PDF・Excel・Word・メール(.eml)・テキスト<br />複数まとめてOK{!isTouch && " ／ 画像は Ctrl+V で貼り付けもできます"}
+                  </div>
+                </div>
+                <input ref={fileInputRef} type="file" multiple accept={DOC_ACCEPT} style={{ display: "none" }} onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
+                <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={e => { addFiles(e.target.files); e.target.value = ""; }} />
+
+                {isTouch && (
+                  <button type="button" style={{ ...styles.ghostBtn, width: "100%", justifyContent: "center", marginTop: 8, minHeight: 44, fontSize: 14 }} disabled={phase !== "pick"} onClick={() => cameraInputRef.current?.click()}>
+                    カメラで撮影する
+                  </button>
+                )}
+
+                {items.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
+                    {items.map(it => (
+                      <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", borderRadius: 8, background: "var(--clr26221a)", fontSize: 12.5 }}>
+                        <FileText size={14} />
+                        <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.name}</span>
+                        <span style={{ color: "var(--clr8f8a7c)", fontSize: 11 }}>{fmtSize(it.size)}</span>
+                        {phase === "pick" && (
+                          <button type="button" style={{ ...styles.iconBtn, width: 28, height: 28 }} onClick={() => setItems(prev => prev.filter(x => x.id !== it.id))} aria-label="外す"><X size={14} /></button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ marginTop: 12 }}>
+                  <div style={lbl}>文章を貼り付け(メール・LINE・メモなど)</div>
+                  <textarea
+                    style={{ ...inp, minHeight: 84, resize: "vertical", lineHeight: 1.5 }}
+                    value={pasteText}
+                    disabled={phase !== "pick"}
+                    placeholder="例: 静岡日産 沼津店様より、2柱リフトが下がらないとの連絡。来週火曜の午前に訪問希望。"
+                    onChange={e => setPasteText(e.target.value)}
+                  />
+                </div>
+
+                <div style={{ fontSize: 11, color: "var(--clr8f8a7c)", marginTop: 8, lineHeight: 1.5 }}>
+                  読み取った内容は確認画面に出ます。勝手に登録はしません。資料はGASを通してGeminiへ送られます。
+                </div>
+
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>
+                  <button type="button" style={styles.ghostBtn} onClick={onClose} disabled={phase === "parsing"}>キャンセル</button>
+                  <button type="button" style={{ ...styles.primaryBtn, minHeight: 40 }} onClick={readNow} disabled={phase === "parsing"}>
+                    {phase === "parsing" ? <React.Fragment><RefreshCw size={15} className="spin-icon" /> 読み取り中…</React.Fragment> : <React.Fragment><ScanSvg size={15} /> 読み取る</React.Fragment>}
+                  </button>
+                </div>
+                {phase === "parsing" && progress && <div style={{ fontSize: 11.5, color: "var(--clrc7c1b3)", marginTop: 8, textAlign: "right" }}>{progress}</div>}
+              </React.Fragment>
+            )}
+
+            {phase === "review" && (
+              <React.Fragment>
+                <div style={{ padding: "8px 10px", borderRadius: 8, fontSize: 12, lineHeight: 1.5, color: "var(--clrc7c1b3)", background: "var(--clr26221a)", border: "1px solid var(--clr3a352b)", marginBottom: 10 }}>
+                  {results.length}件の案件を読み取りました。内容を確認して、違うところは直してから登録してください。
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {results.map((r, idx) => (
+                    <div key={r._id} style={{ border: `1px solid ${r._on ? "var(--clrc68a3d)" : "var(--clr3a352b)"}`, borderRadius: 10, padding: "10px 12px", opacity: r._on ? 1 : 0.55 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 700, cursor: "pointer" }}>
+                          <input type="checkbox" checked={r._on} onChange={e => updateResult(r._id, { _on: e.target.checked })} style={{ width: 18, height: 18 }} />
+                          案件 {idx + 1}
+                        </label>
+                        <div style={{ flex: 1 }} />
+                        <button type="button" style={{ ...styles.ghostBtn, padding: "5px 10px", fontSize: 12 }} onClick={() => { const { _id, _on, ...rec } = r; onOpenOne(rec, attachSource ? sourceFiles : []); }}>
+                          詳細画面で開く
+                        </button>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                        <div style={{ flex: "2 1 220px", minWidth: 0 }}>
+                          <div style={lbl}>拠点名（件名）*</div>
+                          <input style={inp} value={r.subject} list="docread-subjects" onChange={e => updateResult(r._id, { subject: e.target.value, code: "" })} />
+                        </div>
+                        <div style={{ flex: "1 1 150px", minWidth: 0 }}>
+                          <div style={lbl}>種別*</div>
+                          <select style={inp} value={r.kind} onChange={e => changeKind(r, e.target.value)}>
+                            <option value="">（選択）</option>
+                            {kinds.map(k => <option key={k.id || k.name} value={k.name}>{k.name}</option>)}
+                          </select>
+                        </div>
+                        <div style={{ flex: "1 1 150px", minWidth: 0 }}>
+                          <div style={lbl}>得意先</div>
+                          <input style={inp} value={r.customer} list="docread-customers" onChange={e => updateResult(r._id, { customer: e.target.value })} />
+                        </div>
+                        <div style={{ flex: "1 1 120px", minWidth: 0 }}>
+                          <div style={lbl}>営業担当</div>
+                          <input style={inp} value={r.contactName} list="docread-contacts" onChange={e => updateResult(r._id, { contactName: e.target.value })} />
+                        </div>
+                        <div style={{ flex: "1 1 120px", minWidth: 0 }}>
+                          <div style={lbl}>担当者</div>
+                          <input style={inp} value={r.personInCharge} onChange={e => updateResult(r._id, { personInCharge: e.target.value })} />
+                        </div>
+                        <div style={{ flex: "1 1 120px", minWidth: 0 }}>
+                          <div style={lbl}>型式</div>
+                          <input style={inp} value={r.model} onChange={e => updateResult(r._id, { model: e.target.value })} />
+                        </div>
+                        <div style={{ flex: "1 1 120px", minWidth: 0 }}>
+                          <div style={lbl}>製造番号・年式</div>
+                          <input style={inp} value={r.serialYear} onChange={e => updateResult(r._id, { serialYear: toHalfWidth(e.target.value) })} />
+                        </div>
+                        <div style={{ flex: "1 1 100%", minWidth: 0 }}>
+                          <div style={lbl}>内容</div>
+                          <textarea style={{ ...inp, minHeight: 52, resize: "vertical", lineHeight: 1.45 }} value={r.content} onChange={e => updateResult(r._id, { content: e.target.value })} />
+                        </div>
+                        {dateLabels(r.kind).map(([dk, tk, label]) => <React.Fragment key={dk}>{dateField(r, dk, tk, label)}</React.Fragment>)}
+                        <div style={{ flex: "1 1 100%", minWidth: 0 }}>
+                          <div style={lbl}>備考</div>
+                          <input style={inp} value={r.note} onChange={e => updateResult(r._id, { note: e.target.value })} />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <datalist id="docread-subjects">{(dictionary.subjects || []).slice(0, 600).map(s => <option key={s} value={s} />)}</datalist>
+                <datalist id="docread-customers">{(dictionary.customers || []).map(s => <option key={s} value={s} />)}</datalist>
+                <datalist id="docread-contacts">{(dictionary.contacts || []).map(s => <option key={s} value={s} />)}</datalist>
+
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 14 }}>
+                  {sourceFiles.length > 0 && (
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+                      <input type="checkbox" checked={attachSource} onChange={e => setAttachSource(e.target.checked)} style={{ width: 18, height: 18 }} />
+                      元の資料を添付ファイルに付ける
+                    </label>
+                  )}
+                  <div style={{ flex: 1 }} />
+                  <button type="button" style={styles.ghostBtn} onClick={() => setPhase("pick")} disabled={registering}>読み直す</button>
+                  <button type="button" style={{ ...styles.primaryBtn, minHeight: 40 }} onClick={register} disabled={registering || selected.length === 0}>
+                    {registering ? <React.Fragment><RefreshCw size={15} className="spin-icon" /> 登録中…</React.Fragment> : <React.Fragment><Check size={15} /> {selected.length}件を登録</React.Fragment>}
+                  </button>
+                </div>
+              </React.Fragment>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     // ================= クイック登録(スマホの「＋追加」) =================
     // 音声入力を主役にした作り: 大きな録音ボタン → 解析結果が各欄に入る → 確認して「登録」
     function QuickAddForm({ mode = "manual", gasUrl, voiceDictionary, customerOptions, kinds, getColor, onSave, onCancel, onReorderCustomerOptions, onReorderKinds, onSetOptionColor, onRemoveCustomerOption, onRenameCustomerOption }) {
@@ -4166,7 +4756,7 @@
     }
 
     function MobilePhoneView({
-      onForcePc, records, allRecords, codes, tags, searchQuery, setSearchQuery, onAdd, onAddVoice, onEdit, onDelete, onOpenEquip, getColor,
+      onForcePc, records, allRecords, codes, tags, searchQuery, setSearchQuery, onAdd, onAddVoice, onAddDoc, onEdit, onDelete, onOpenEquip, getColor,
       exportBackup, exportScheduleXlsx, exportScheduleIcs, onImportBackupClick, gasUrl, syncing, syncError, fetchFromCloud, onOpenCloudConfig,
       calCursor, setCalCursor, calAxis, setCalAxis, theme, setTheme, hideCompleted, setHideCompleted,
       boardRouteFilter, setBoardRouteFilter, activeBoardStatuses, statusVisibility, boardLayout, onMoveStatus, onReorderStatuses, onExpandStatus,
@@ -4342,6 +4932,20 @@
           </div>
           )}
 
+          {onAddDoc && (
+            <button
+              onClick={onAddDoc}
+              style={{
+                position: "fixed", right: 20, bottom: 160, width: 56, height: 56, borderRadius: 28,
+                background: "var(--clrc68a3d)", color: "var(--clr151310)", border: "none", boxShadow: "0 8px 24px rgba(0,0,0,0.4)",
+                display: "flex", alignItems: "center", justifyContent: "center", zIndex: 40,
+              }}
+              title="資料から読み取り"
+              aria-label="資料から読み取り"
+            >
+              <ScanSvg size={24} />
+            </button>
+          )}
           <button
             onClick={onAddVoice}
             style={{
@@ -5029,7 +5633,7 @@
     }
 
     // ================= Compact Notion-Style Record Form with Smart Date Visibility =================
-    function RecordForm({ gasUrl, voiceDictionary, records, initial, codes, dealerGroups, kinds, tags, getStatusesForKind, customerOptions, contactOptions, chargeOptions, modelOptions, onCancel, onSave, onDelete, onOpenEquip, getColor, onSetOptionColor, onReorderCustomerOptions, onReorderContactOptions, onReorderChargeOptions, onReorderModelOptions, onReorderTags, onReorderKinds, onReorderStatuses, onUploadAttachment, onSaveAttachments, onUpdateField, onRemoveCustomerOption, onRemoveContactOption, onRemoveChargeOption, onRemoveModelOption, onRenameCustomerOption, onRenameContactOption, onRenameChargeOption, onRenameModelOption, onRenameTag }) {
+    function RecordForm({ gasUrl, voiceDictionary, records, initial, codes, dealerGroups, kinds, tags, getStatusesForKind, customerOptions, contactOptions, chargeOptions, modelOptions, onCancel, onSave, onDelete, onOpenEquip, getColor, onSetOptionColor, onReorderCustomerOptions, onReorderContactOptions, onReorderChargeOptions, onReorderModelOptions, onReorderTags, onReorderKinds, onReorderStatuses, onUploadAttachment, onUploadFileMeta, onSaveAttachments, onUpdateField, onRemoveCustomerOption, onRemoveContactOption, onRemoveChargeOption, onRemoveModelOption, onRenameCustomerOption, onRenameContactOption, onRenameChargeOption, onRenameModelOption, onRenameTag }) {
       const [subject, setSubject] = useState(initial?.subject || "");
       const [kind, setKind] = useState(initial?.kind || "");
       const [code, setCode] = useState(initial?.code || "");
@@ -5297,6 +5901,42 @@
         onSave(buildRecordPayload(), true);
       };
 
+      // 資料からの読み取り(新規登録のときだけ表示)。読み取った1件目を各欄にセットし、元資料は添付に加える
+      const [showDocFill, setShowDocFill] = useState(false);
+      const fillFromDoc = async (r, files) => {
+        setShowDocFill(false);
+        if (r.subject) {
+          const hit = r.code ? codes.find(c => c.code === r.code) : null;
+          if (hit) pickCode(hit);
+          else { setSubject(r.subject); setCodeQuery(""); setShowSuggest(false); setCode(""); }
+        }
+        if (r.kind && kinds.some(k => k.name === r.kind)) handleKindChange(r.kind);
+        if (r.customer) setCustomer(r.customer);
+        if (r.contactName) setContactName(r.contactName);
+        if (r.personInCharge) setPersonInCharge(r.personInCharge);
+        if (r.model) setModel(r.model);
+        if (r.serialYear) setSerialYear(r.serialYear);
+        if (r.content) setContent(r.content);
+        if (r.note) setNote(prev => (prev ? prev + "\n" : "") + r.note);
+        if (r.visitDate) { setVisitDate(r.visitDate); if (r.visitTime) setVisitTime(r.visitTime); }
+        if (r.workDate) { setWorkDate(r.workDate); if (r.workTime) setWorkTime(r.workTime); }
+        if (r.precheckDate) { setPrecheckDate(r.precheckDate); if (r.precheckTime) setPrecheckTime(r.precheckTime); }
+        if (r.honkouseiDate) { setHonkouseiDate(r.honkouseiDate); if (r.honkouseiTime) setHonkouseiTime(r.honkouseiTime); }
+        if (onUploadFileMeta && files && files.length) {
+          setUploadingCount(files.length);
+          for (const f of files) {
+            try {
+              const meta = await onUploadFileMeta(f);
+              setAttachments(prev => [...prev, { ...meta, category: "source" }]);
+            } catch (e) {
+              alert(`「${f.name}」の添付に失敗しました: ${e.message || e}`);
+            } finally {
+              setUploadingCount(n => Math.max(0, n - 1));
+            }
+          }
+        }
+      };
+
       // 音声入力(新規登録のときだけ表示)。解析結果は各欄にセットするだけで、保存は「保存」を押したときのみ
       const voice = useVoiceInput({
         gasUrl,
@@ -5320,7 +5960,30 @@
             onClick={e => e.stopPropagation()}
             onKeyDown={e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); submit(); } }}
           >
-            {!initial?.id && <VoiceInlineButton voice={voice} />}
+            {!initial?.id && (
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 8 }}>
+                <VoiceInlineButton voice={voice} />
+                <button
+                  type="button"
+                  onClick={() => setShowDocFill(true)}
+                  style={{ display: "flex", alignItems: "center", gap: 7, padding: "7px 14px", fontSize: 12.5, fontWeight: 600, borderRadius: 999, cursor: "pointer", border: "1px solid var(--clr3a352b)", background: "transparent", color: "var(--clrc7c1b3)", marginBottom: 12 }}
+                >
+                  <ScanSvg size={15} /> 資料から読み取り
+                </button>
+              </div>
+            )}
+            {showDocFill && (
+              <DocReadModal
+                mode="fill"
+                gasUrl={gasUrl}
+                dictionary={voiceDictionary}
+                kinds={kinds}
+                codes={codes}
+                dealerGroups={dealerGroups}
+                onClose={() => setShowDocFill(false)}
+                onFill={fillFromDoc}
+              />
+            )}
             <div style={{ position: "relative", marginBottom: 16 }}>
               <input
                 style={styles.notionTitleInput}
