@@ -247,7 +247,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.2.6";
+    const APP_VERSION = "1.2.7";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -818,6 +818,89 @@
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [ready, initialSyncDone]);
 
+      // ================= 設定・マスタ同期(settings) =================
+      // 選択肢・色・ステータス構成・台帳の列設定などを1つの settings にまとめ、GAS の settings シートと同期する。
+      // ・起動時/定期取得/手動取得で json.settings が返ってきたら各stateへ反映
+      // ・ユーザーが変更したら1秒待ってから saveSettings で送信(初回クラウド取得の完了前は送らない)
+      // ・クラウドに settings がまだ無いときは自動では送らない(古い端末の設定で上書きしないため)。
+      //   最初の1回は、メインの端末で「クラウドへ送信」を押すか、どれかの設定を変更すると保存される
+      const settingsSnapshot = useMemo(() => ({
+        codes, dealerGroups, kinds, tags, customerOptions, contactOptions, chargeOptions, modelOptions,
+        customColors, statusesKousei, statusesShuuri, statusVisibility,
+        tableColumnOrder, tableHiddenColumns, customTableViews,
+      }), [codes, dealerGroups, kinds, tags, customerOptions, contactOptions, chargeOptions, modelOptions, customColors, statusesKousei, statusesShuuri, statusVisibility, tableColumnOrder, tableHiddenColumns, customTableViews]);
+      const settingsJson = useMemo(() => JSON.stringify(settingsSnapshot), [settingsSnapshot]);
+      const settingsSnapshotRef = useRef(settingsSnapshot);
+      settingsSnapshotRef.current = settingsSnapshot;
+      const lastSettingsJsonRef = useRef(null);      // クラウドと一致していると分かっている設定(JSON)
+      const settingsTimerRef = useRef(null);
+      const settingsLocalEditAtRef = useRef(0);       // 最後にこの端末で設定を変えた時刻(送信待ち中はクラウドで上書きしない)
+      const settingsSetters = {
+        codes: setCodes, dealerGroups: setDealerGroups, kinds: setKinds, tags: setTags,
+        customerOptions: setCustomerOptions, contactOptions: setContactOptions, chargeOptions: setChargeOptions, modelOptions: setModelOptions,
+        customColors: setCustomColors, statusesKousei: setStatusesKousei, statusesShuuri: setStatusesShuuri, statusVisibility: setStatusVisibility,
+        tableColumnOrder: setTableColumnOrder, tableHiddenColumns: setTableHiddenColumns, customTableViews: setCustomTableViews,
+      };
+      // クラウドの settings を各stateへ反映する。force=false(自動取得)のときは、この端末の未送信の変更を優先する
+      const applyCloudSettings = (cloud, force = false) => {
+        if (!cloud || typeof cloud !== "object" || Array.isArray(cloud)) return false;
+        const cloudJsonKeyed = JSON.stringify(cloud);
+        if (!force) {
+          if (settingsTimerRef.current || Date.now() - settingsLocalEditAtRef.current < 15000) return false;
+          if (lastSettingsJsonRef.current === cloudJsonKeyed) return false; // 前回から変わっていない
+        }
+        const cur = settingsSnapshotRef.current;
+        const merged = {};
+        Object.keys(cur).forEach(k => {
+          const v = cloud[k];
+          const ok = v !== undefined && v !== null && (Array.isArray(cur[k]) ? Array.isArray(v) : (typeof v === "object" && !Array.isArray(v)));
+          merged[k] = ok ? v : cur[k];
+          if (ok && JSON.stringify(v) !== JSON.stringify(cur[k])) settingsSetters[k](v);
+        });
+        lastSettingsJsonRef.current = JSON.stringify(merged);
+        return true;
+      };
+      const applyCloudSettingsRef = useRef(applyCloudSettings);
+      applyCloudSettingsRef.current = applyCloudSettings;
+      const cloudSettingsSeenRef = useRef(false); // クラウドに settings が保存済みだと確認できたか
+      const sendSettingsToCloud = async (snapshot) => {
+        if (!gasUrl.trim()) return false;
+        const json = JSON.stringify(snapshot);
+        try {
+          const res = await fetch(gasUrl.trim(), {
+            method: "POST",
+            mode: "cors",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify({ action: "saveSettings", settings: snapshot }),
+          });
+          const out = await res.json().catch(() => null);
+          if (out && out.status === "ok") {
+            lastSettingsJsonRef.current = json;
+            cloudSettingsSeenRef.current = true;
+            return true;
+          }
+          console.warn("Settings sync: GAS未対応または失敗", out);
+          return false;
+        } catch (e) {
+          console.warn("Settings sync error:", e);
+          return false;
+        }
+      };
+      // 設定が変わったら1秒後に自動送信(初回クラウド取得の完了後のみ)
+      useEffect(() => {
+        if (!ready || !gasUrl.trim() || !initialSyncDone) return;
+        if (lastSettingsJsonRef.current === null) { lastSettingsJsonRef.current = settingsJson; return; } // 基準を記録するだけ
+        if (settingsJson === lastSettingsJsonRef.current) return;
+        settingsLocalEditAtRef.current = Date.now();
+        clearTimeout(settingsTimerRef.current);
+        settingsTimerRef.current = setTimeout(async () => {
+          settingsTimerRef.current = null;
+          await sendSettingsToCloud(settingsSnapshotRef.current);
+        }, 1000);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [settingsJson, initialSyncDone, ready]);
+      useEffect(() => () => clearTimeout(settingsTimerRef.current), []);
+
       const getColor = useCallback((val, fallbackIdx = 0) => {
         if (!val) return "var(--clr6b6658)";
         if (customColors[val]) return customColors[val];
@@ -1043,6 +1126,11 @@
               decision.ids.forEach(id => { if (map.delete(id)) hasChange = true; });
               return hasChange ? Array.from(map.values()) : prev;
             });
+          }
+          // 設定・マスタ(settings)が返ってきたら反映する(この端末に未送信の変更があるときは見送る)
+          if (json && json.settings && typeof json.settings === "object") {
+            cloudSettingsSeenRef.current = true;
+            applyCloudSettingsRef.current(json.settings, false);
           }
         } catch (e) {
           console.warn("Silent cloud fetch skipped:", e);
@@ -1622,9 +1710,18 @@
             }
             const merged = Array.from(map.values());
             setRecords(merged);
+            // 設定・マスタ(settings)も取得して反映する(手動取得なので、この端末の未送信の変更よりクラウドを優先)
+            let settingsMsg = "";
+            if (json.settings && typeof json.settings === "object") {
+              clearTimeout(settingsTimerRef.current);
+              settingsTimerRef.current = null;
+              cloudSettingsSeenRef.current = true;
+              applyCloudSettings(json.settings, true);
+              settingsMsg = "\n選択肢・色・ステータスなどの設定も反映しました。";
+            }
             setSyncError(false);
             setInitialSyncDone(true);
-            alert(`クラウドから ${json.records.length} 件のデータを取得・統合しました。`);
+            alert(`クラウドから ${json.records.length} 件のデータを取得・統合しました。${settingsMsg}`);
           } else {
             alert("データの取得に失敗しました。正しいURLか確認してください。");
           }
@@ -1650,8 +1747,14 @@
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({ syncRecords: records }),
           });
+          // 設定・マスタ(settings)も一緒に送信する
+          clearTimeout(settingsTimerRef.current);
+          settingsTimerRef.current = null;
+          const settingsOk = await sendSettingsToCloud(settingsSnapshotRef.current);
           setSyncError(false);
-          alert("クラウドへの一括バックアップ保存が完了しました。");
+          alert(settingsOk
+            ? "クラウドへの一括バックアップ保存が完了しました(選択肢・色・ステータスなどの設定も保存しました)。"
+            : "クラウドへの一括バックアップ保存が完了しました。\n※設定の保存はできませんでした(GASが最新版か確認してください)。");
         } catch (e) {
           console.error(e);
           alert("クラウド通信エラーが発生しました: " + e.message);
