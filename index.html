@@ -247,7 +247,7 @@
 
     // ---------- app version ----------
     // 〇(メジャー).△(マイナー).×(パッチ) 形式。画面右上と「クラウド連携・管理メニュー」内に表示されます。
-    const APP_VERSION = "1.2.7";
+    const APP_VERSION = "1.2.8";
     const AUTO_BACKUP_KEY = "kousei:auto-backups";
 
     // ---------- storage helpers ----------
@@ -641,6 +641,44 @@
     }
 
     // ================= Main App =================
+    // ================= 時刻入力(10分 / 15分刻み) =================
+    // ブラウザ標準の時刻入力は刻みを守らない(iPhoneでは1分単位のホイールになる)ため、「時」「分」の2つの選択欄にする。
+    // 刻みはメニューの「時刻の刻み」で 10分/15分 を選べる(設定同期の対象)。App の描画時に window.__kdTimeStep へ反映される。
+    // 既存データに刻みから外れた時刻(例 9:05)があっても消えないよう、その分は選択肢に残す。
+    function TimeSelect({ value, onChange, style, selectStyle }) {
+      const step = (typeof window !== "undefined" && Number(window.__kdTimeStep)) || 15;
+      const hhmm = toHHMM(value);
+      const [h, m] = hhmm ? hhmm.split(":") : ["", ""];
+      const minutes = [];
+      for (let i = 0; i < 60; i += step) minutes.push(pad(i));
+      if (m && !minutes.includes(m)) { minutes.push(m); minutes.sort(); }
+      const sel = {
+        background: "transparent", border: "none", color: "inherit", font: "inherit", padding: "0 2px",
+        cursor: "pointer", outline: "none", appearance: "none", WebkitAppearance: "none", textAlign: "center", ...selectStyle,
+      };
+      const changeHour = (nh) => {
+        if (!nh) { onChange(""); return; }
+        onChange(`${nh}:${m || "00"}`);
+      };
+      const changeMin = (nm) => {
+        if (!h) { onChange(nm ? `09:${nm}` : ""); return; }
+        onChange(`${h}:${nm || "00"}`);
+      };
+      return (
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 0, ...style }} title={`時刻(${step}分刻み)`}>
+          <select style={sel} value={h} onChange={e => changeHour(e.target.value)} aria-label="時">
+            <option value="">--</option>
+            {Array.from({ length: 24 }, (_, i) => pad(i)).map(x => <option key={x} value={x}>{x}</option>)}
+          </select>
+          <span style={{ opacity: 0.7 }}>:</span>
+          <select style={sel} value={m} onChange={e => changeMin(e.target.value)} aria-label="分">
+            <option value="">--</option>
+            {minutes.map(x => <option key={x} value={x}>{x}</option>)}
+          </select>
+        </span>
+      );
+    }
+
     function App() {
       const [records, setRecords, recLoaded] = useStorageState(REC_KEY, []);
       const [codes, setCodes, codeLoaded] = useStorageState(CODE_KEY, DEFAULT_CODES);
@@ -672,6 +710,8 @@
       const [tableColumnWidths, setTableColumnWidths, tableWidthLoaded] = useStorageState(TABLE_COL_WIDTH_KEY, DEFAULT_COLUMN_WIDTHS);
       const [gasUrl, setGasUrl, gasUrlLoaded] = useStorageState(GAS_URL_KEY, "https://script.google.com/macros/s/AKfycbxvcVpIHVjdq0BrN56Mp1t1ew5JHPrfHfDhMm9SWgU1PGtxM1wtCIBfcIpXPBGrD5D0/exec");
       const [theme, setTheme, themeLoaded] = useStorageState(THEME_KEY, "dark");
+      const [timeStep, setTimeStep] = useStorageState("kousei:time-step", 15); // 時刻入力の刻み(10 or 15分)
+      if (typeof window !== "undefined") window.__kdTimeStep = Number(timeStep) === 10 ? 10 : 15;
 
       // テーマが変わったらHTMLルート要素のdata-theme属性を更新(CSS変数がこれを見て切り替わる)
       useEffect(() => {
@@ -827,8 +867,8 @@
       const settingsSnapshot = useMemo(() => ({
         codes, dealerGroups, kinds, tags, customerOptions, contactOptions, chargeOptions, modelOptions,
         customColors, statusesKousei, statusesShuuri, statusVisibility,
-        tableColumnOrder, tableHiddenColumns, customTableViews,
-      }), [codes, dealerGroups, kinds, tags, customerOptions, contactOptions, chargeOptions, modelOptions, customColors, statusesKousei, statusesShuuri, statusVisibility, tableColumnOrder, tableHiddenColumns, customTableViews]);
+        tableColumnOrder, tableHiddenColumns, customTableViews, timeStep,
+      }), [codes, dealerGroups, kinds, tags, customerOptions, contactOptions, chargeOptions, modelOptions, customColors, statusesKousei, statusesShuuri, statusVisibility, tableColumnOrder, tableHiddenColumns, customTableViews, timeStep]);
       const settingsJson = useMemo(() => JSON.stringify(settingsSnapshot), [settingsSnapshot]);
       const settingsSnapshotRef = useRef(settingsSnapshot);
       settingsSnapshotRef.current = settingsSnapshot;
@@ -840,6 +880,7 @@
         customerOptions: setCustomerOptions, contactOptions: setContactOptions, chargeOptions: setChargeOptions, modelOptions: setModelOptions,
         customColors: setCustomColors, statusesKousei: setStatusesKousei, statusesShuuri: setStatusesShuuri, statusVisibility: setStatusVisibility,
         tableColumnOrder: setTableColumnOrder, tableHiddenColumns: setTableHiddenColumns, customTableViews: setCustomTableViews,
+        timeStep: setTimeStep,
       };
       // クラウドの settings を各stateへ反映する。force=false(自動取得)のときは、この端末の未送信の変更を優先する
       const applyCloudSettings = (cloud, force = false) => {
@@ -853,7 +894,9 @@
         const merged = {};
         Object.keys(cur).forEach(k => {
           const v = cloud[k];
-          const ok = v !== undefined && v !== null && (Array.isArray(cur[k]) ? Array.isArray(v) : (typeof v === "object" && !Array.isArray(v)));
+          const ok = v !== undefined && v !== null && (Array.isArray(cur[k]) ? Array.isArray(v)
+            : (cur[k] !== null && typeof cur[k] === "object") ? (typeof v === "object" && !Array.isArray(v))
+            : typeof v === typeof cur[k]);
           merged[k] = ok ? v : cur[k];
           if (ok && JSON.stringify(v) !== JSON.stringify(cur[k])) settingsSetters[k](v);
         });
@@ -2462,6 +2505,15 @@
             <button style={styles.ghostBtn} onClick={restoreFromAutoBackup} title="この端末に自動保存された過去のデータから復元">
               <Upload size={14} /> 自動バックアップから復元
             </button>
+            <span style={{ ...styles.ghostBtn, display: "inline-flex", alignItems: "center", gap: 6, cursor: "default" }} title="日程の時刻を選ぶときの刻み">
+              時刻の刻み
+              {[10, 15].map(n => (
+                <button key={n} type="button" onClick={() => setTimeStep(n)}
+                  style={{ padding: "2px 8px", borderRadius: 6, border: `1px solid ${Number(timeStep) === n ? "var(--clrc68a3d)" : "var(--clr3a352b)"}`, background: Number(timeStep) === n ? "rgba(198,138,61,0.18)" : "transparent", color: "inherit", cursor: "pointer", fontSize: 12 }}>
+                  {n}分
+                </button>
+              ))}
+            </span>
               </div>
             )}
             <input
@@ -2948,11 +3000,10 @@
           <div style={styles.cellPopoverBackdrop} onClick={onClose} />
           <div style={{ ...styles.cellPopover, ...popoverStyleFor(rect, 240, hasEndDateField ? 400 : 340) }} onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
-              <input
-                type="time"
-                style={{ ...styles.cellPopoverInput, flex: 1, textAlign: "center" }}
+              <TimeSelect
+                style={{ ...styles.cellPopoverInput, flex: 1, justifyContent: "center" }}
                 value={time || ""}
-                onChange={e => changeTime(e.target.value)}
+                onChange={v => changeTime(v)}
               />
               {time && (
                 <button style={styles.iconBtnSm} onClick={() => changeTime("")} title="時刻をクリア">
@@ -4479,7 +4530,7 @@
           <div style={lbl}>{label}</div>
           <div style={{ display: "flex", gap: 6 }}>
             <input type="date" style={{ ...inp, flex: 1, minWidth: 0 }} value={r[dk] || ""} onChange={e => updateResult(r._id, { [dk]: e.target.value })} />
-            <input type="time" style={{ ...inp, width: 96, flex: "0 0 96px" }} value={r[tk] || ""} onChange={e => updateResult(r._id, { [tk]: e.target.value })} />
+            <TimeSelect style={{ ...inp, width: 104, flex: "0 0 104px", justifyContent: "center" }} value={r[tk] || ""} onChange={v => updateResult(r._id, { [tk]: v })} />
           </div>
         </div>
       );
@@ -6877,11 +6928,10 @@
             <CalendarIcon size={12} /> {dateValue ? fmtJP(dateValue) : "未入力"}
             {hasEndDate && <span style={{ color: "var(--clr8fb3d9)" }}> 〜 {fmtJP(endDateValue)}</span>}
           </button>
-          <input
-            type="time"
-            style={styles.dtTimeInputNotion}
+          <TimeSelect
+            style={{ ...styles.dtTimeInputNotion, width: "auto" }}
             value={timeValue || ""}
-            onChange={e => onTimeChange(e.target.value)}
+            onChange={v => onTimeChange(v)}
           />
 
           {open && (
